@@ -7,6 +7,8 @@ use crate::proto::{object_metadata::ObjectType, ObjectMetadata};
 use std::fs;
 #[cfg(target_family = "unix")]
 use std::os::unix::fs::MetadataExt;
+#[cfg(target_family = "windows")]
+use std::os::windows::fs::MetadataExt;
 use std::path::Path;
 use std::time::SystemTime;
 use tracing::debug;

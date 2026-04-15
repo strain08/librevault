@@ -1,9 +1,21 @@
 use std::hash::{Hash, Hasher};
 
-use multihash::MultihashDigest;
 use prost::Message;
 
 use crate::proto::ReferenceHash;
+
+/// Encode a BLAKE3-256 digest as a self-describing multihash.
+/// Wire format: [0x1e, 0x20, <32 bytes>]
+///   0x1e — multicodec varint for blake3-256
+///   0x20 — digest length (32) as varint
+fn blake3_multihash(data: &[u8]) -> Vec<u8> {
+    let digest = blake3::hash(data);
+    let mut out = Vec::with_capacity(34);
+    out.push(0x1e_u8);
+    out.push(0x20_u8);
+    out.extend_from_slice(digest.as_bytes());
+    out
+}
 
 pub trait ReferenceExt {
     fn from_serialized(serialized: &[u8]) -> Self;
@@ -13,7 +25,7 @@ pub trait ReferenceExt {
 impl ReferenceExt for ReferenceHash {
     fn from_serialized(serialized: &[u8]) -> Self {
         Self {
-            multihash: multihash::Code::Sha3_256.digest(serialized).to_bytes(),
+            multihash: blake3_multihash(serialized),
         }
     }
 

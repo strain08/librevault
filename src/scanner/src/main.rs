@@ -3,11 +3,8 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use actix::{Actor, AsyncContext};
-use bucket::actor::ReindexAll;
 use clap::{Parser, Subcommand};
 use directories::ProjectDirs;
-use indexer::pool::IndexerWorkerPool;
 use migration::Migrator;
 use migration::MigratorTrait;
 use rocksdb::{DBCompressionType, IteratorMode, Options, PrefixRange, ReadOptions, DB};
@@ -15,8 +12,9 @@ use sea_orm::{ConnectOptions, Database, DatabaseConnection};
 use tokio::time::sleep;
 use tracing::{debug, info};
 
-use crate::bucket::Bucket;
+use crate::bucket::spawn_bucket;
 use crate::identity::IdentityKeeper;
+use crate::indexer::pool::IndexerPool;
 
 mod bucket;
 mod chunkstorage;
@@ -31,22 +29,9 @@ mod snapshot_storage;
 mod sqlentity;
 
 async fn make_snapshot(db: Arc<DB>, rdb: Arc<DatabaseConnection>) {
-    let root = Path::new(".");
-
-    let indexer_pool = IndexerWorkerPool::new().start();
-
-    let bucket = Bucket::create(|ctx| {
-        Bucket::new(
-            db.clone(),
-            rdb.clone(),
-            root.to_path_buf(),
-            indexer_pool.clone().downgrade(),
-            ctx.address().downgrade(),
-        ).await
-    });
-
-    bucket.do_send(ReindexAll {});
-
+    let pool = Arc::new(IndexerPool::new());
+    let bucket = spawn_bucket(db, rdb, Path::new(".").to_path_buf(), pool).await;
+    bucket.reindex_all().await;
     sleep(Duration::from_secs(60 * 10)).await;
 }
 
@@ -75,7 +60,7 @@ enum Identity {
     PrintPeerId,
 }
 
-#[actix_rt::main]
+#[tokio::main]
 async fn main() {
     tracing_subscriber::fmt::init();
 
@@ -96,7 +81,7 @@ async fn main() {
         let mut options = Options::default();
         options.set_compression_type(DBCompressionType::Zstd);
         options.create_if_missing(true);
-        DB::open(&options, rocksdb_path).unwrap()
+        Arc::new(DB::open(&options, rocksdb_path).unwrap())
     };
 
     let rdb = {
@@ -112,10 +97,9 @@ async fn main() {
         options.sqlx_logging(false);
 
         let db = Database::connect(options).await.unwrap();
-
         Migrator::status(&db).await.unwrap();
         Migrator::up(&db, None).await.unwrap();
-        db
+        Arc::new(db)
     };
 
     match args.command {
@@ -129,7 +113,6 @@ async fn main() {
             );
             for i in iter {
                 let v = i.unwrap().0;
-                // let x = Snapshot::decode(&*v).unwrap();
                 println!("{:?}", String::from_utf8(v.into_vec()));
             }
         }
@@ -142,35 +125,29 @@ async fn main() {
                 opts,
             );
             for i in iter {
-                // let v = i.unwrap().1;
                 let v = i.unwrap().0;
-                // let x = Snapshot::decode(&*v).unwrap();
                 println!("{:?}", String::from_utf8(v.into_vec()));
             }
         }
         Commands::MakeSnapshot => {
-            make_snapshot(Arc::new(db), Arc::new(rdb)).await;
+            make_snapshot(db, rdb).await;
         }
         Commands::Identity(Identity::Generate { force }) => {
             if identity_path.exists() && !force {
                 panic!("Identity already exists in {identity_path:?}");
-            };
-
+            }
             let keeper = IdentityKeeper::new(&identity_path);
             let _ = keeper.generate();
         }
         Commands::Identity(Identity::PrintPeerId) => {
             let keeper = IdentityKeeper::new(&identity_path);
             let keypair = keeper.try_get().unwrap();
-
             println!("{}", keypair.public().to_peer_id());
         }
         Commands::Run => {
             let keeper = IdentityKeeper::new(&identity_path);
             let id_keys = keeper.get();
-
-            let p2p = p2p::P2PNetwork::new(id_keys).start();
-
+            let _p2p = p2p::spawn_p2p(id_keys);
             sleep(Duration::from_secs(60 * 10)).await;
         }
     }

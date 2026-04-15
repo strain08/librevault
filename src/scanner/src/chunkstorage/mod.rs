@@ -1,15 +1,9 @@
 use std::error::Error;
-use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
-use std::str::FromStr;
 
-use librevault_core::indexer::reference::ReferenceExt;
 use librevault_core::proto::ReferenceHash;
-use prost::Message;
-use serde::{Deserialize, Serialize};
 use thiserror::Error as ThisError;
 
-pub mod actor;
 pub mod materialized;
 
 #[derive(ThisError, Debug)]
@@ -45,8 +39,8 @@ pub enum ChunkLocationHint {
 
 #[derive(Default)]
 pub struct QueryResult {
-    chunk: Vec<u8>,
-    hint: ChunkLocationHint,
+    pub chunk: Vec<u8>,
+    pub hint: ChunkLocationHint,
 }
 
 #[async_trait::async_trait]

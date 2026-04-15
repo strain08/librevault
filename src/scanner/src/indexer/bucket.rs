@@ -1,24 +1,22 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 
-use actix::{Actor, Addr, AsyncContext, Context, Handler, WeakRecipient};
 use librevault_core::indexer::reference::ReferenceMaker;
 use librevault_core::proto::{snapshot, ReferenceHash, Snapshot};
 use slab::Slab;
+use tokio::sync::mpsc;
 use tracing::{debug, error, warn};
 
 use crate::chunkstorage::materialized::MaterializedFolder;
 use crate::datastream_storage::DataStreamStorage;
-use crate::indexer::pool::IndexerWorkerPool;
+use crate::indexer::pool::IndexerPool;
 use crate::indexer::{
     IndexingEvent, IndexingTask, IndexingTaskResult, IndexingTaskRoutingInfo, WrappedIndexingTask,
 };
 
 struct SnapshotTaskGroup {
     parent: Option<ReferenceHash>,
-    // paths: HashSet<PathBuf>,
     tasks: Vec<(IndexingTask, Option<IndexingTaskResult>)>,
-
     total_objects: usize,
     total_chunks: usize,
     total_datastreams: usize,
@@ -26,15 +24,7 @@ struct SnapshotTaskGroup {
 
 impl SnapshotTaskGroup {
     fn new(parent: Option<ReferenceHash>) -> Self {
-        Self {
-            parent,
-
-            tasks: vec![],
-
-            total_objects: 0,
-            total_chunks: 0,
-            total_datastreams: 0,
-        }
+        Self { parent, tasks: vec![], total_objects: 0, total_chunks: 0, total_datastreams: 0 }
     }
 
     fn is_finalized(&self) -> bool {
@@ -51,123 +41,106 @@ impl SnapshotTaskGroup {
         self.total_objects += 1;
         self.total_chunks += result.chunks.len();
         self.total_datastreams += result.datastreams.len();
-
         let task_id = result.routing_info.id;
-        debug_assert!(
-            self.tasks[task_id].1.is_none(),
-            "Indexing result is repeated!"
-        );
+        debug_assert!(self.tasks[task_id].1.is_none(), "Indexing result is repeated!");
         self.tasks[task_id].1 = Some(result);
     }
 }
 
-pub struct BucketIndexer {
-    pool: Addr<IndexerWorkerPool>,
+pub struct BucketIndexerHandle {
+    pub cmd_tx: mpsc::Sender<IndexingTask>,
+}
 
-    groups: Slab<SnapshotTaskGroup>,
-    groups_a: VecDeque<usize>,
-
-    ms: Addr<MaterializedFolder>,
+pub fn spawn_bucket_indexer(
+    pool: Arc<IndexerPool>,
+    ms: Arc<MaterializedFolder>,
     dss: Arc<DataStreamStorage>,
-    ev_handler: WeakRecipient<IndexingEvent>,
+    event_tx: mpsc::Sender<IndexingEvent>,
+) -> BucketIndexerHandle {
+    let (cmd_tx, cmd_rx) = mpsc::channel(256);
+    tokio::spawn(run_bucket_indexer(cmd_rx, pool, ms, dss, event_tx));
+    BucketIndexerHandle { cmd_tx }
 }
 
-impl BucketIndexer {
-    pub fn new(
-        pool: Addr<IndexerWorkerPool>,
-        ms: Addr<MaterializedFolder>,
-        dss: Arc<DataStreamStorage>,
-        ev_handler: WeakRecipient<IndexingEvent>,
-    ) -> Self {
-        Self {
-            pool,
-            groups: Default::default(),
-            groups_a: Default::default(),
-            ms,
-            dss,
-            ev_handler,
-        }
-    }
-}
+async fn run_bucket_indexer(
+    mut cmd_rx: mpsc::Receiver<IndexingTask>,
+    pool: Arc<IndexerPool>,
+    ms: Arc<MaterializedFolder>,
+    dss: Arc<DataStreamStorage>,
+    event_tx: mpsc::Sender<IndexingEvent>,
+) {
+    let mut groups: Slab<SnapshotTaskGroup> = Default::default();
+    let mut groups_a: VecDeque<usize> = Default::default();
+    let (result_tx, mut result_rx) = mpsc::channel::<IndexingTaskResult>(256);
 
-impl Actor for BucketIndexer {
-    type Context = Context<Self>;
-}
+    loop {
+        tokio::select! {
+            cmd = cmd_rx.recv() => {
+                let Some(task) = cmd else { break };
 
-impl Handler<IndexingTask> for BucketIndexer {
-    type Result = ();
+                let group_id = if !groups_a.is_empty() {
+                    *groups_a.front().unwrap()
+                } else {
+                    let group_id = groups.insert(SnapshotTaskGroup::new(None));
+                    groups_a.push_back(group_id);
+                    group_id
+                };
+                warn!("Group ID: {group_id}");
 
-    fn handle(&mut self, task: IndexingTask, ctx: &mut Self::Context) -> Self::Result {
-        let group_id = if !self.groups_a.is_empty() {
-            *self.groups_a.front().unwrap()
-        } else {
-            let group = SnapshotTaskGroup::new(None);
-            let group_id = self.groups.insert(group);
-            self.groups_a.push_back(group_id);
-            group_id
-        };
-        warn!("Group ID: {group_id}");
-        let group = &mut self.groups[group_id];
+                let id = groups[group_id].register_task(&task);
 
-        let id = group.register_task(&task);
+                let wrapped = WrappedIndexingTask {
+                    routing_info: IndexingTaskRoutingInfo {
+                        group: group_id,
+                        id,
+                        result_tx: result_tx.clone(),
+                    },
+                    task,
+                    ms: ms.clone(),
+                    dss: dss.clone(),
+                };
 
-        let wrapped = WrappedIndexingTask {
-            routing_info: IndexingTaskRoutingInfo {
-                group: group_id,
-                id,
-                result_receiver: ctx.address().into(),
-            },
-            task,
-            ms: self.ms.clone().downgrade(),
-            dss: self.dss.clone(),
-        };
-        self.pool.do_send(wrapped);
-    }
-}
-
-impl Handler<IndexingTaskResult> for BucketIndexer {
-    type Result = ();
-
-    fn handle(&mut self, msg: IndexingTaskResult, ctx: &mut Self::Context) -> Self::Result {
-        let group_key = msg.routing_info.group;
-
-        let group = &mut self.groups[group_key];
-        group.set_result(msg);
-
-        // Create snapshot
-        if group.is_finalized() {
-            let group = self.groups.remove(group_key);
-            let mut objects = Vec::with_capacity(group.total_objects);
-            let mut chunks = Vec::with_capacity(group.total_chunks);
-            let mut datastreams = Vec::with_capacity(group.total_datastreams);
-
-            for result in group.tasks.into_iter().map(|v| v.1.unwrap()) {
-                objects.push(result.object);
-                chunks.extend(result.chunks);
-                datastreams.extend(result.datastreams);
+                let pool = pool.clone();
+                tokio::spawn(async move { pool.run(wrapped).await });
             }
 
-            debug!(
-                "Building snapshot: objects={}, chunks={}, datastreams={}",
-                objects.len(),
-                chunks.len(),
-                datastreams.len()
-            );
+            result = result_rx.recv() => {
+                let Some(result) = result else { break };
+                let group_key = result.routing_info.group;
+                groups[group_key].set_result(result);
 
-            let snapshot = Snapshot {
-                parents: vec![],
-                r#type: snapshot::Type::Full as i32,
-                object_md: objects.iter().map(|o| o.reference().1).collect(),
-                datastream: datastreams.iter().map(|d| d.reference().1).collect(),
-            };
+                if groups[group_key].is_finalized() {
+                    let group = groups.remove(group_key);
+                    let mut objects = Vec::with_capacity(group.total_objects);
+                    let mut chunks = Vec::with_capacity(group.total_chunks);
+                    let mut datastreams = Vec::with_capacity(group.total_datastreams);
 
-            let ev_handler = self.ev_handler.upgrade().unwrap();
-            ev_handler.do_send(IndexingEvent::SnapshotCreated {
-                snapshot,
-                objects,
-                datastreams,
-                chunks,
-            });
+                    for result in group.tasks.into_iter().map(|v| v.1.unwrap()) {
+                        objects.push(result.object);
+                        chunks.extend(result.chunks);
+                        datastreams.extend(result.datastreams);
+                    }
+
+                    debug!(
+                        "Building snapshot: objects={}, chunks={}, datastreams={}",
+                        objects.len(), chunks.len(), datastreams.len()
+                    );
+
+                    let snapshot = Snapshot {
+                        parents: vec![],
+                        r#type: snapshot::Type::Full as i32,
+                        object_md: objects.iter().map(|o| o.reference().1).collect(),
+                        datastream: datastreams.iter().map(|d| d.reference().1).collect(),
+                    };
+
+                    let _ = event_tx.send(IndexingEvent::SnapshotCreated {
+                        snapshot,
+                        objects,
+                        datastreams,
+                        chunks,
+                    }).await;
+                }
+            }
         }
     }
 }

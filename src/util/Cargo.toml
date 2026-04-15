@@ -12,7 +12,7 @@ base32 = "0.4.0"
 path-slash = "0.2.1"
 unicode-normalization = "0.1.19"
 
-tokio = {version = "1.13.0", features = ["fs", "io-util"] }
+tokio = { version = "1.52.0", features = ["fs", "io-util"] }
 
 [dev-dependencies]
 tempfile = "3.2.0"

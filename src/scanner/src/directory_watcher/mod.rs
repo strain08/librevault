@@ -1,18 +1,23 @@
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
-use actix::{Actor, ActorContext, AsyncContext, Handler, Message};
-use notify::{RecommendedWatcher, Watcher};
+use notify::{RecommendedWatcher, RecursiveMode, Watcher};
+use tracing::debug;
 
-pub mod actor;
-
-pub struct DirectoryWatcher {
-    watcher: Box<dyn Watcher + Send + Sync + 'static>,
+/// Spawns a filesystem watcher for `root`. The returned handle must be kept
+/// alive for as long as watching is desired — dropping it stops the watcher.
+pub struct DirectoryWatcherHandle {
+    _watcher: RecommendedWatcher,
 }
 
-impl DirectoryWatcher {
-    pub fn new(watcher: Box<dyn Watcher + Send + Sync + 'static>) -> Self {
-        Self {
-            watcher,
-        }
-    }
+pub fn spawn_directory_watcher(root: PathBuf) -> DirectoryWatcherHandle {
+    let mut watcher = notify::recommended_watcher(move |ev: notify::Result<notify::Event>| {
+        debug!("Change detected: {ev:?}");
+    })
+    .expect("failed to create filesystem watcher");
+
+    watcher
+        .watch(&root, RecursiveMode::Recursive)
+        .expect("failed to watch directory");
+
+    DirectoryWatcherHandle { _watcher: watcher }
 }

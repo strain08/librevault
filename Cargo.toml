@@ -1,8 +1,8 @@
 [workspace]
+resolver = "2"
 members = [
     "src/util",
     "src/daemon-rs",
-    "src/rabin",
     "src/librevault-core",
     "src/scanner",
     "src/migration",

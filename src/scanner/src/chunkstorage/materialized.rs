@@ -2,7 +2,6 @@ use std::io::SeekFrom;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use actix::Addr;
 use librevault_core::path::PointerPath;
 use librevault_core::proto::object_metadata::ObjectType;
 use librevault_core::proto::{ChunkMetadata, DataStream, ReferenceHash};
@@ -17,7 +16,6 @@ use walkdir::WalkDir;
 
 use crate::chunkstorage::{ChunkLocationHint, ChunkProvider, ChunkStorageError, QueryResult};
 use crate::datastream_storage::DataStreamStorage;
-use crate::object_storage;
 use crate::object_storage::ObjectMetadataStorage;
 use crate::rdb::RocksDBObjectCRUD;
 use crate::sqlentity::materialized;
@@ -27,7 +25,7 @@ pub struct MaterializedFolder {
     db: Arc<DB>,
     rdb: Arc<DatabaseConnection>,
     dss: Arc<DataStreamStorage>,
-    objstore: Addr<ObjectMetadataStorage>,
+    objstore: Arc<ObjectMetadataStorage>,
 }
 
 impl MaterializedFolder {
@@ -36,7 +34,7 @@ impl MaterializedFolder {
         db: Arc<DB>,
         rdb: Arc<DatabaseConnection>,
         dss: Arc<DataStreamStorage>,
-        objstore: Addr<ObjectMetadataStorage>,
+        objstore: Arc<ObjectMetadataStorage>,
     ) -> Self {
         Self {
             root: root.into(),
@@ -105,34 +103,18 @@ impl MaterializedFolder {
         })
     }
 
-    pub async fn assume_materialized(&self, object_md: &ReferenceHash) {
-        // let txn = self.rdb.begin().await.unwrap();
-
-        let object_md = self
-            .objstore
-            .send(object_storage::Command::GetEntity {
-                refh: object_md.clone(),
-            })
-            .await
-            .unwrap();
-
-        let object_storage::Response::GetEntity {entity: object_md} = object_md else { panic!() };
-        let object_md = object_md.unwrap();
+    pub async fn assume_materialized(&self, object_md_refh: &ReferenceHash) {
+        let object_md = self.objstore.get_entity(object_md_refh).unwrap();
         let object_path: PointerPath = object_md.path.into();
 
         if object_md.r#type == ObjectType::File as i32 {
             let datastream_ref = object_md.stream.unwrap();
             let datastream: DataStream = self.dss.get_entity(&datastream_ref).unwrap();
-
             let all_chunks = self.dss.get_chunk_md_bulk(&datastream.chunk_md);
-
-            // println!("{all_chunks:?}");
 
             let mut offset = 0;
             for (chunk_md_refh, chunk_md) in all_chunks {
-                let Some(chunk_md) = chunk_md else {
-                    continue
-                };
+                let Some(chunk_md) = chunk_md else { continue };
                 self.assume_materialized_chunk(
                     &*self.rdb,
                     &chunk_md_refh,
@@ -144,16 +126,14 @@ impl MaterializedFolder {
                 offset += chunk_md.size as u64;
             }
         }
-
-        // txn.commit().await.unwrap();
     }
 
     async fn get_from_hint(
         &self,
         hint: ChunkLocationHint,
     ) -> Result<QueryResult, ChunkStorageError> {
-        let ChunkLocationHint::MaterializedLocation { path, offset, length} = &hint else {
-            return Err(ChunkStorageError::ChunkNotFound)
+        let ChunkLocationHint::MaterializedLocation { path, offset, length } = &hint else {
+            return Err(ChunkStorageError::ChunkNotFound);
         };
 
         let mut f = match tokio::fs::File::open(path).await {
@@ -163,17 +143,17 @@ impl MaterializedFolder {
 
         if f.seek(SeekFrom::Start(*offset)).await.is_err() {
             return Err(ChunkStorageError::ChunkNotFound);
-        };
+        }
 
         let mut chunk = vec![0; *length];
         if f.read_exact(&mut chunk).await.is_err() {
             return Err(ChunkStorageError::ChunkNotFound);
         }
 
-        return Ok(QueryResult { chunk, hint });
+        Ok(QueryResult { chunk, hint })
     }
 
-    /// List all actual paths, including dirty (not indexed)
+    /// List all actual paths, including dirty (not indexed).
     pub fn list_dirty_paths(&self) -> Vec<PathBuf> {
         WalkDir::new(&self.root)
             .min_depth(1)
@@ -189,7 +169,7 @@ impl ChunkProvider for MaterializedFolder {
     async fn get(
         &self,
         hash: &ReferenceHash,
-        hint: Option<ChunkLocationHint>,
+        _hint: Option<ChunkLocationHint>,
     ) -> Result<QueryResult, ChunkStorageError> {
         let files = materialized::Entity::find()
             .filter(materialized::Column::ChunkMdHash.eq(hash.as_ref()))
@@ -201,15 +181,12 @@ impl ChunkProvider for MaterializedFolder {
 
         for file in files {
             let pointer_path = PointerPath::from(file.path);
-
             let path = pointer_path.as_path(Some(&self.root)).unwrap();
-
             let hint = ChunkLocationHint::MaterializedLocation {
                 path,
                 offset: file.offset.try_into().unwrap(),
                 length: chunk_md.size as usize,
             };
-
             return self.get_from_hint(hint).await;
         }
 

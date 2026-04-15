@@ -1,33 +1,29 @@
-use actix::{Actor, Addr, Context, Handler, SyncArbiter};
-use actix_rt::System;
+use std::sync::Arc;
 
-use crate::indexer::worker::IndexerWorker;
+use tokio::sync::Semaphore;
+use tracing::warn;
+
+use crate::indexer::worker::run_indexer_task;
 use crate::indexer::WrappedIndexingTask;
 
-pub struct IndexerWorkerPool {
-    arbiter: Addr<IndexerWorker>,
+pub struct IndexerPool {
+    semaphore: Arc<Semaphore>,
 }
 
-impl IndexerWorkerPool {
+impl IndexerPool {
     pub fn new() -> Self {
         let threads = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(1);
-        let arbiter = SyncArbiter::start(threads, || {
-            IndexerWorker::new(System::current().arbiter().clone())
-        });
-        Self { arbiter }
+        Self {
+            semaphore: Arc::new(Semaphore::new(threads)),
+        }
     }
-}
 
-impl Actor for IndexerWorkerPool {
-    type Context = Context<Self>;
-}
-
-impl Handler<WrappedIndexingTask> for IndexerWorkerPool {
-    type Result = ();
-
-    fn handle(&mut self, msg: WrappedIndexingTask, _ctx: &mut Self::Context) -> Self::Result {
-        self.arbiter.do_send(msg);
+    /// Acquire a concurrency slot and run the task. Intended to be called from
+    /// inside a `tokio::spawn` so the caller is not blocked.
+    pub async fn run(&self, task: WrappedIndexingTask) {
+        let _permit = self.semaphore.acquire().await.unwrap();
+        run_indexer_task(task).await;
     }
 }

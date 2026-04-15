@@ -1,18 +1,13 @@
 mod composed_event;
 
-// use crate::node::p2p::codec::{MeshlanCodec, MeshlanProtocol};
-// use crate::node::p2p::composed_event::ComposedEvent;
 use std::net::{Ipv4Addr, Ipv6Addr};
-use std::sync::Arc;
 use std::time::Duration;
 
-use actix::{Actor, Addr, AsyncContext, Context, Handler, Message, WeakRecipient};
 use composed_event::ComposedEvent;
-use libp2p::futures::{Stream, StreamExt, TryStreamExt};
+use libp2p::futures::StreamExt;
 use libp2p::kad::KademliaConfig;
 use libp2p::multiaddr::multiaddr;
-use libp2p::request_response::{ProtocolSupport, RequestResponse, RequestResponseConfig};
-use libp2p::swarm::{ConnectionHandler, NetworkBehaviour, SwarmEvent};
+use libp2p::swarm::{NetworkBehaviour, SwarmEvent};
 use libp2p::{
     core::upgrade,
     gossipsub::{
@@ -28,7 +23,8 @@ use libp2p::{
     tcp::{tokio::Transport as TokioTcpTransport, Config as TcpConfig},
     yamux, Multiaddr, PeerId, Swarm, Transport,
 };
-use tracing::{info, trace, warn};
+use tokio::task::JoinHandle;
+use tracing::{info, warn};
 
 const PROTOCOL_FAMILY: &str = "meshlan/1.0.0";
 
@@ -39,7 +35,6 @@ pub(crate) struct NodeBehaviour {
     pub(crate) gossipsub: Gossipsub,
     pub(crate) identify: Identify,
     pub(crate) kad: Kademlia<MemoryStore>,
-    // pub(crate) request_response: RequestResponse<MeshlanCodec>,
 }
 
 impl NodeBehaviour {
@@ -48,16 +43,13 @@ impl NodeBehaviour {
         let peer_id = PeerId::from(public_key.clone());
 
         let gossipsub = {
-            let gossipsub_config = GossipsubConfigBuilder::default()
-                .heartbeat_interval(Duration::from_secs(60)) // This is set to aid debugging by not cluttering the log space
-                .validation_mode(ValidationMode::Strict) // This sets the kind of message validation. The default is Strict (enforce message signing)
+            let config = GossipsubConfigBuilder::default()
+                .heartbeat_interval(Duration::from_secs(60))
+                .validation_mode(ValidationMode::Strict)
                 .build()
-                .expect("invalid config");
-            Gossipsub::new(
-                MessageAuthenticity::Signed(id_keys.clone()),
-                gossipsub_config,
-            )
-            .expect("incorrect configuration")
+                .expect("invalid gossipsub config");
+            Gossipsub::new(MessageAuthenticity::Signed(id_keys.clone()), config)
+                .expect("incorrect gossipsub configuration")
         };
 
         let mdns =
@@ -71,87 +63,45 @@ impl NodeBehaviour {
             Kademlia::with_config(peer_id, MemoryStore::new(peer_id), config)
         };
 
-        // let request_response = RequestResponse::new(
-        //     MeshlanCodec::default(),
-        //     vec![(MeshlanProtocol {}, ProtocolSupport::Full)],
-        //     RequestResponseConfig::default(),
-        // );
-
-        Self {
-            mdns,
-            gossipsub,
-            identify,
-            kad,
-            // request_response,
-        }
+        Self { mdns, gossipsub, identify, kad }
     }
 }
 
-#[derive(Debug, Message)]
-#[rtype(result = "()")]
-struct WrappedEvent(<Swarm<NodeBehaviour> as Stream>::Item);
+pub struct P2PHandle(JoinHandle<()>);
 
-pub struct P2PNetwork {
-    swarm: Option<Swarm<NodeBehaviour>>,
-}
+pub fn spawn_p2p(id_keys: Keypair) -> P2PHandle {
+    let peer_id = PeerId::from(id_keys.public());
+    info!("Local peer id: {:?}", peer_id);
 
-impl Actor for P2PNetwork {
-    type Context = Context<Self>;
+    let noise_keys = noise::Keypair::<noise::X25519Spec>::new()
+        .into_authentic(&id_keys)
+        .expect("Signing libp2p-noise static DH keypair failed.");
 
-    fn started(&mut self, ctx: &mut Context<Self>) {
-        let mut swarm = self.swarm.take().unwrap();
+    let transport = TokioTcpTransport::new(TcpConfig::default().nodelay(true))
+        .upgrade(upgrade::Version::V1)
+        .authenticate(noise::NoiseConfig::xx(noise_keys).into_authenticated())
+        .multiplex(yamux::YamuxConfig::default())
+        .boxed();
 
-        let bound_multiaddrs = vec![
-            multiaddr!(Ip4(Ipv4Addr::UNSPECIFIED), Tcp(0u16)),
-            multiaddr!(Ip6(Ipv6Addr::UNSPECIFIED), Tcp(0u16)),
-        ];
-        for bound_multiaddr in bound_multiaddrs {
-            swarm.listen_on(bound_multiaddr).unwrap();
-        }
+    let mut swarm =
+        SwarmBuilder::with_tokio_executor(transport, NodeBehaviour::new(id_keys), peer_id).build();
 
-        let myself = ctx.address();
+    for addr in [
+        multiaddr!(Ip4(Ipv4Addr::UNSPECIFIED), Tcp(0u16)),
+        multiaddr!(Ip6(Ipv6Addr::UNSPECIFIED), Tcp(0u16)),
+    ] {
+        swarm.listen_on(addr).unwrap();
+    }
 
-        tokio::spawn(async move {
-            loop {
-                tokio::select! {
-                    event = swarm.select_next_some() => {
-                        myself.do_send(WrappedEvent(event));
-                    }
+    let handle = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                event = swarm.select_next_some() => {
+                    warn!("{event:?}");
                 }
             }
-        });
-    }
-}
+        }
+    });
 
-impl P2PNetwork {
-    pub fn new(id_keys: Keypair) -> Self {
-        let peer_id = PeerId::from(id_keys.public());
-        info!("Local peer id: {:?}", peer_id);
-
-        let noise_keys = noise::Keypair::<noise::X25519Spec>::new()
-            .into_authentic(&id_keys)
-            .expect("Signing libp2p-noise static DH keypair failed.");
-
-        let transport_conf = TcpConfig::default().nodelay(true);
-        let transport = TokioTcpTransport::new(transport_conf)
-            .upgrade(upgrade::Version::V1)
-            .authenticate(noise::NoiseConfig::xx(noise_keys).into_authenticated())
-            .multiplex(yamux::YamuxConfig::default())
-            .boxed();
-
-        let behaviour = NodeBehaviour::new(id_keys);
-
-        let swarm = SwarmBuilder::with_tokio_executor(transport, behaviour, peer_id).build();
-
-        Self { swarm: Some(swarm) }
-    }
-}
-
-impl Handler<WrappedEvent> for P2PNetwork {
-    type Result = ();
-
-    fn handle(&mut self, msg: WrappedEvent, ctx: &mut Self::Context) -> Self::Result {
-        let event = msg.0;
-        warn!("{event:?}");
-    }
+    P2PHandle(handle)
 }
