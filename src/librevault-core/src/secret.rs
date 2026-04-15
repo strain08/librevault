@@ -283,7 +283,7 @@ mod tests {
 
     #[test]
     fn test_roundtrip() {
-        let secret = Secret::new();
+        let secret = Secret::random();
         let serialized = secret.to_string();
         let parsed = Secret::from_str(serialized.as_str()).unwrap();
         let serialized_once_more = parsed.to_string();
@@ -292,14 +292,14 @@ mod tests {
 
     #[test]
     fn test_clone() {
-        let secret1 = Secret::new();
+        let secret1 = Secret::random();
         let secret2 = secret1.clone();
         assert_eq!(secret1.to_string(), secret2.to_string());
     }
 
     #[test]
     fn test_signverify_good() {
-        let secret = Secret::new();
+        let secret = Secret::random();
         let message = b"123123121";
         let signature = secret.sign(message).unwrap();
         assert!(secret.verify(message, &signature).unwrap());
@@ -307,7 +307,7 @@ mod tests {
 
     #[test]
     fn test_signverify_bad() {
-        let secret = Secret::new();
+        let secret = Secret::random();
         let message = b"123123121";
         let signature = b"aojdasjod";
         assert_eq!(
