@@ -1,3 +1,24 @@
+//! libp2p swarm setup for Librevault peer discovery and messaging.
+//!
+//! [`spawn_p2p`] builds a [`Swarm`] with the following behaviours and starts
+//! its event loop in a Tokio task:
+//!
+//! | Behaviour | Purpose |
+//! |-----------|---------|
+//! | mDNS | LAN peer discovery |
+//! | Gossipsub | Pub/sub metadata broadcast |
+//! | Identify | Exchange protocol versions and addresses |
+//! | Kademlia | WAN DHT peer routing |
+//!
+//! Transport stack: TCP → Noise XX (mutual auth + encryption) → Yamux
+//! (multiplexing).  The node listens on all IPv4 and IPv6 interfaces.
+//!
+//! # Note
+//!
+//! Message handling is a stub: events are currently only logged.  Folder-level
+//! authentication (HMAC token from the folder [`Secret`](librevault_core::secret::Secret))
+//! and the chunk transfer protocol are not yet wired up.
+
 mod composed_event;
 
 use std::net::{Ipv4Addr, Ipv6Addr};
@@ -30,6 +51,7 @@ const PROTOCOL_FAMILY: &str = "meshlan/1.0.0";
 
 #[derive(NetworkBehaviour)]
 #[behaviour(out_event = "ComposedEvent")]
+/// Composed libp2p [`NetworkBehaviour`] for a Librevault node.
 pub(crate) struct NodeBehaviour {
     pub(crate) mdns: TokioMdns,
     pub(crate) gossipsub: Gossipsub,
@@ -67,8 +89,13 @@ impl NodeBehaviour {
     }
 }
 
+/// Handle to the running P2P task.  The task runs until this is dropped.
 pub struct P2PHandle(JoinHandle<()>);
 
+/// Build and start the libp2p swarm.
+///
+/// `id_keys` is the node's persistent Ed25519 identity from [`IdentityKeeper`](crate::identity::IdentityKeeper).
+/// The swarm listens on random TCP ports on both IPv4 and IPv6.
 pub fn spawn_p2p(id_keys: Keypair) -> P2PHandle {
     let peer_id = PeerId::from(id_keys.public());
     info!("Local peer id: {:?}", peer_id);

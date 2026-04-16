@@ -1,3 +1,22 @@
+//! `scanner` — main Librevault daemon binary.
+//!
+//! Provides a CLI with the following subcommands:
+//!
+//! | Command | Description |
+//! |---------|-------------|
+//! | `run` | Start the P2P swarm (libp2p). |
+//! | `make-snapshot` | Index the current directory and write a snapshot to RocksDB. |
+//! | `list-datastreams` | Dump all datastream keys from RocksDB. |
+//! | `list-snapshots` | Dump all snapshot keys from RocksDB. |
+//! | `identity generate [--force]` | Create or replace the persistent peer keypair. |
+//! | `identity print-peer-id` | Print the libp2p PeerId derived from the stored keypair. |
+//!
+//! Data is stored in the platform-specific config directory
+//! (`com.Librevault.Librevault Client`):
+//! - `rocksdb/` — RocksDB database (snapshots, objects, datastreams, chunks).
+//! - `data.db3` — SQLite database (materialized chunk locations).
+//! - `identity.bin` — libp2p keypair in protobuf encoding.
+
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;

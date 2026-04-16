@@ -1,3 +1,16 @@
+//! [`MaterializedFolder`] — read chunks from already-synced files on disk.
+//!
+//! A "materialized" chunk is one whose bytes are available as a contiguous
+//! region inside a synced file.  This module records those locations in SQLite
+//! (the `materialized` table) so that chunk reads avoid re-scanning the whole
+//! folder.
+//!
+//! The [`MaterializedFolder`] also provides
+//! [`resolve_chunk_md_by_plaintext_hash`](MaterializedFolder::resolve_chunk_md_by_plaintext_hash)
+//! which the indexer uses for deduplication: if we already know the chunk's
+//! plaintext hash maps to an existing [`ChunkMetadata`], we reuse that
+//! metadata instead of re-encrypting.
+
 use std::io::SeekFrom;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -20,6 +33,7 @@ use crate::object_storage::ObjectMetadataStorage;
 use crate::rdb::RocksDBObjectCRUD;
 use crate::sqlentity::materialized;
 
+/// Reads chunks from synced files and tracks their locations in SQLite.
 pub struct MaterializedFolder {
     root: PathBuf,
     db: Arc<DB>,
@@ -88,6 +102,11 @@ impl MaterializedFolder {
         }
     }
 
+    /// Look up a [`ChunkMetadata`] reference by the chunk's plaintext hash.
+    ///
+    /// Returns the ciphertext-hash reference that can be passed to
+    /// [`DataStreamStorage::get_chunk_md`] to retrieve the full metadata.
+    /// Returns `None` if this plaintext hash has never been indexed.
     pub async fn resolve_chunk_md_by_plaintext_hash(
         &self,
         chunk_pt_refh: &ReferenceHash,
@@ -103,6 +122,11 @@ impl MaterializedFolder {
         })
     }
 
+    /// Record all chunks of a file as materialized at their current on-disk positions.
+    ///
+    /// Called after a file has been fully assembled on disk.  Reads the object's
+    /// datastream from RocksDB, iterates its chunks, and upserts each one into
+    /// the SQLite materialized table.
     pub async fn assume_materialized(&self, object_md_refh: &ReferenceHash) {
         let object_md = self.objstore.get_entity(object_md_refh).unwrap();
         let object_path: PointerPath = object_md.path.into();

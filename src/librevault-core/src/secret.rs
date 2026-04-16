@@ -1,3 +1,23 @@
+//! Folder [`Secret`] — a three-tier cryptographic identity for a sync folder.
+//!
+//! Each folder is identified by an Ed25519 keypair.  From that single root key
+//! three privilege levels are derived:
+//!
+//! | Variant | Type char | Can sign | Can decrypt | Can verify |
+//! |---------|-----------|----------|-------------|------------|
+//! | [`Secret::Signer`] | `A` | ✓ | ✓ | ✓ |
+//! | [`Secret::Decrypter`] | `B` | — | ✓ | ✓ |
+//! | [`Secret::Verifier`] | `C` | — | — | ✓ |
+//!
+//! The symmetric key (used for AES-256-GCM-SIV chunk encryption) is derived
+//! from the Ed25519 private key via SHA3-256.
+//!
+//! # String representation
+//!
+//! Secrets are serialized as `<type><version><base58-payload><luhn-digit>`,
+//! e.g. `A2<payload><check>`.  The Luhn checksum uses the Base58 alphabet to
+//! catch single-character transcription errors.
+
 use std::fmt::{Debug, Display, Formatter};
 use std::str::FromStr;
 
@@ -14,20 +34,30 @@ lazy_static! {
         Luhn::new("123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz").unwrap();
 }
 
+/// Errors that can occur when parsing, deriving, or using a [`Secret`].
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Clone)]
 pub enum SecretError {
+    /// The input string was too short or malformed to extract type/version/payload.
     ParseFailed,
+    /// The version character (position 1) is not `'2'`.
     InvalidVersion,
+    /// The Luhn check digit did not match.
     ChecksumError {
         secret: String,
         expected: char,
         computed: char,
         payload: String,
     },
+    /// Base58 decoding of the payload failed.
     Base58Error,
+    /// A low-level cryptographic operation (key parsing, signing) failed.
     CryptoError,
+    /// The type character (position 0) is not `'A'`, `'B'`, or `'C'`.
     InvalidType,
+    /// The operation requires a privilege level not available on this variant
+    /// (e.g. calling [`Secret::sign`] on a `Verifier`).
     DeriveError,
+    /// The provided signature bytes cannot be decoded as an Ed25519 signature.
     InvalidSignatureFormat,
 }
 
@@ -37,18 +67,29 @@ impl Display for SecretError {
     }
 }
 
+/// A folder secret at one of three privilege levels.
+///
+/// Create a fresh full secret with [`Secret::random`], then hand out derived
+/// lower-privilege variants via [`Secret::derive`] (use `'B'` or `'C'`).
+///
+/// Implements [`Display`] / [`FromStr`] for human-readable Base58 strings,
+/// and [`serde`] via those same conversions.
 #[derive(Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub enum Secret {
+    /// Full-privilege secret: sign, decrypt, and verify.  Serialized as `A2…`.
     Signer {
         private_key: SecretKey,
+        /// SHA3-256 of the private key bytes; used as the AES-256-GCM-SIV key.
         symmetric_key: Vec<u8>,
         public_key: PublicKey,
     },
+    /// Read-only secret: decrypt and verify, but not sign.  Serialized as `B2…`.
     Decrypter {
         symmetric_key: Vec<u8>,
         public_key: PublicKey,
     },
+    /// Verify-only secret: check signatures, but no access to plaintext.  Serialized as `C2…`.
     Verifier {
         public_key: PublicKey,
     },
@@ -63,6 +104,7 @@ impl Default for Secret {
 }
 
 impl Secret {
+    /// Generate a fresh [`Secret::Signer`] backed by a random Ed25519 keypair.
     pub fn random() -> Self {
         let mut rng = OsRng::default();
         let keypair: Keypair = Keypair::generate(&mut rng);
@@ -81,6 +123,10 @@ impl Secret {
         }
     }
 
+    /// Return the AES-256-GCM-SIV symmetric key.
+    ///
+    /// Available on `Signer` and `Decrypter` variants; returns
+    /// [`SecretError::DeriveError`] for `Verifier`.
     pub fn get_symmetric_key(&self) -> Result<&[u8], SecretError> {
         match self {
             Secret::Signer { symmetric_key, .. } | Secret::Decrypter { symmetric_key, .. } => {
@@ -98,6 +144,14 @@ impl Secret {
         }
     }
 
+    /// Derive a secret at the requested privilege level.
+    ///
+    /// - `'A'` → [`Secret::Signer`] (same level; requires `self` to be `Signer`)
+    /// - `'B'` → [`Secret::Decrypter`] (requires `self` to be `Signer`)
+    /// - `'C'` → [`Secret::Verifier`] (available from any variant)
+    ///
+    /// Returns [`SecretError::DeriveError`] when the requested level is higher
+    /// than what `self` holds, or when `ty` is not `'A'`, `'B'`, or `'C'`.
     pub fn derive(&self, ty: char) -> Result<Self, SecretError> {
         match ty {
             'A' => Ok(Secret::Signer {
@@ -116,6 +170,10 @@ impl Secret {
         }
     }
 
+    /// Sign `message` with the Ed25519 private key.
+    ///
+    /// Returns a 64-byte signature, or [`SecretError::DeriveError`] if `self`
+    /// is not a [`Secret::Signer`].
     pub fn sign(&self, message: &[u8]) -> Result<Vec<u8>, SecretError> {
         let keypair = Keypair::from_bytes(
             &([
@@ -128,6 +186,10 @@ impl Secret {
         Ok(keypair.sign(message).to_bytes().to_vec())
     }
 
+    /// Verify that `signature` is a valid Ed25519 signature over `message`.
+    ///
+    /// Returns `Ok(true)` on success, `Ok(false)` if the signature is valid
+    /// bytes but does not match, or an error if `signature` cannot be decoded.
     pub fn verify(&self, message: &[u8], signature: &[u8]) -> Result<bool, SecretError> {
         let signature = ed25519::Signature::from_bytes(signature)
             .ok()
@@ -135,10 +197,12 @@ impl Secret {
         Ok(self.get_public_key()?.verify(message, &signature).is_ok())
     }
 
+    /// Return the folder identifier: SHA3-256 of the Ed25519 public key (32 bytes).
     pub fn get_id(&self) -> Vec<u8> {
         Sha3_256::digest(self.get_public_key().unwrap().as_bytes()).to_vec()
     }
 
+    /// Return [`get_id`](Self::get_id) encoded as a lowercase hex string.
     pub fn get_id_hex(&self) -> String {
         self.get_id().encode_hex()
     }

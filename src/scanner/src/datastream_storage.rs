@@ -1,3 +1,9 @@
+//! RocksDB storage for [`DataStream`] and [`ChunkMetadata`] messages.
+//!
+//! Both types share the same [`DB`] instance under different key prefixes:
+//! - `"bucket.datastream:"` for [`DataStream`]
+//! - `"bucket.chunk:"` for [`ChunkMetadata`]
+
 use std::sync::Arc;
 
 use librevault_core::indexer::reference::ReferenceMaker;
@@ -6,6 +12,7 @@ use rocksdb::DB;
 
 use crate::rdb::RocksDBObjectCRUD;
 
+/// Combined storage for [`DataStream`] and [`ChunkMetadata`] objects.
 pub struct DataStreamStorage {
     db: Arc<DB>,
 }

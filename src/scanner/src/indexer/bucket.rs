@@ -1,3 +1,15 @@
+//! Bucket-level indexer: collects per-file tasks into snapshot groups.
+//!
+//! [`spawn_bucket_indexer`] starts a Tokio task that:
+//! 1. Receives [`IndexingTask`]s via a channel.
+//! 2. Assigns each task to the current open [`SnapshotTaskGroup`].
+//! 3. Dispatches tasks to the [`IndexerPool`] for parallel execution.
+//! 4. When all tasks in a group are complete, builds a [`Snapshot`] and emits
+//!    an [`IndexingEvent::SnapshotCreated`].
+//!
+//! Tasks submitted between two `SnapshotCreated` emissions are batched into
+//! the same group so that a single `reindex_all` produces exactly one snapshot.
+
 use std::collections::VecDeque;
 use std::sync::Arc;
 
@@ -47,10 +59,17 @@ impl SnapshotTaskGroup {
     }
 }
 
+/// Handle to the bucket indexer task.  Send [`IndexingTask`]s via `cmd_tx`.
 pub struct BucketIndexerHandle {
     pub cmd_tx: mpsc::Sender<IndexingTask>,
 }
 
+/// Spawn the bucket indexer task and return its handle.
+///
+/// - `pool` — shared worker pool that limits indexing concurrency.
+/// - `ms` — materialized folder for plaintext-hash deduplication lookups.
+/// - `dss` — datastream/chunk RocksDB store.
+/// - `event_tx` — channel on which [`IndexingEvent`]s are sent.
 pub fn spawn_bucket_indexer(
     pool: Arc<IndexerPool>,
     ms: Arc<MaterializedFolder>,

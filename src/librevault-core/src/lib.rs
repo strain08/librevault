@@ -1,3 +1,18 @@
+//! Core types and primitives for Librevault.
+//!
+//! This crate provides everything shared between the daemon and external tools:
+//!
+//! - [`secret`] — folder [`Secret`](secret::Secret) with three privilege levels
+//!   (sign / decrypt / verify) and Base58+Luhn serialization.
+//! - [`encryption`] — AES-256-GCM-SIV chunk encryption backed by the proto
+//!   [`EncryptedData`](proto::EncryptedData) message.
+//! - [`path`] — cross-platform, unicode-normalized path representation
+//!   ([`PointerPath`](path::PointerPath)).
+//! - [`indexer`] — traits and helpers for building object metadata, chunk
+//!   metadata, and content-addressable references from filesystem entries.
+//! - [`proto`] — Prost-generated Protobuf types (meta v2, protocol v1,
+//!   internal v2, controller v1).
+
 pub mod encryption;
 pub mod indexer;
 pub mod path;

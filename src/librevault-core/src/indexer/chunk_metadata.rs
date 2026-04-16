@@ -1,3 +1,5 @@
+//! Construction of [`ChunkMetadata`] from raw chunk bytes.
+
 use crate::encryption::{EncryptedDataExt, Initialize};
 use crate::indexer::reference::{ReferenceExt, ReferenceMaker};
 use crate::proto::encryption_metadata::{AesGcmSivAlgorithm, Algorithm};
@@ -6,8 +8,21 @@ use tracing::debug;
 
 impl ReferenceMaker for ChunkMetadata {}
 
+/// Build [`ChunkMetadata`] from raw chunk bytes.
 pub trait ChunkMetadataIndexer: Sized {
+    /// Compute the plaintext hash of `data` (BLAKE3-256 multihash of the raw bytes).
+    ///
+    /// Used for deduplication: two chunks with the same plaintext hash are
+    /// identical regardless of which encryption key was used.
     fn compute_plaintext_hash(data: &[u8]) -> ReferenceHash;
+
+    /// Encrypt `data` and assemble a complete [`ChunkMetadata`].
+    ///
+    /// - `key` — 32-byte AES-256-GCM-SIV key (the folder symmetric key).
+    /// - `kid` — key identifier stored in the [`EncryptionMetadata`].
+    ///
+    /// Both the plaintext hash and the ciphertext hash are recorded so that
+    /// deduplication can operate on plaintext while addressing uses ciphertext.
     fn compute_from_buf(data: &[u8], key: &[u8], kid: u32) -> Self;
 }
 

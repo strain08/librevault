@@ -1,3 +1,5 @@
+//! Construction of [`ObjectMetadata`] and [`FileTimes`] from filesystem entries.
+
 use crate::indexer::object_type::ObjectTypeIndexer;
 use crate::indexer::reference::ReferenceMaker;
 use crate::indexer::IndexingError;
@@ -15,7 +17,10 @@ use tracing::debug;
 
 impl ReferenceMaker for ObjectMetadata {}
 
+/// Extract file timestamps from [`fs::Metadata`].
 pub trait FileTimesIndexer: Sized {
+    /// Read mtime, atime, and crtime from `metadata`, expressed as nanoseconds
+    /// since the Unix epoch.
     fn from_metadata(metadata: &fs::Metadata) -> Result<Self, IndexingError>;
 }
 
@@ -39,7 +44,15 @@ impl FileTimesIndexer for FileTimes {
     }
 }
 
+/// Build [`ObjectMetadata`] from a filesystem path.
 pub trait ObjectMetadataIndexer: Sized {
+    /// Collect metadata for the entry at `path` relative to `root`.
+    ///
+    /// - `preserve_symlinks` — when `true`, use `symlink_metadata` so symlinks
+    ///   are recorded as [`ObjectType::Symlink`] rather than being followed.
+    ///
+    /// Platform-specific fields (mode/uid/gid on Unix; file_attributes on
+    /// Windows) are populated automatically via `#[cfg]`.
     fn from_path(path: &Path, root: &Path, preserve_symlinks: bool) -> Result<Self, IndexingError>;
 }
 

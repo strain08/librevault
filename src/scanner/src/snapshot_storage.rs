@@ -1,3 +1,5 @@
+//! RocksDB storage for [`Snapshot`] messages (`"bucket.snapshot:"` prefix).
+
 use std::sync::Arc;
 
 use librevault_core::proto::Snapshot;
@@ -5,6 +7,7 @@ use rocksdb::DB;
 
 use crate::rdb::RocksDBObjectCRUD;
 
+/// Storage for [`Snapshot`] objects keyed by their reference hash.
 pub struct SnapshotStorage {
     db: Arc<DB>,
 }

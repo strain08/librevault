@@ -1,3 +1,10 @@
+//! Generic RocksDB CRUD layer for Protobuf messages.
+//!
+//! [`RocksDBObjectCRUD`] is a blanket trait that any storage struct can
+//! implement by providing a [`DB`] handle and a key prefix.  All keys are
+//! formed as `<prefix><hex(ReferenceHash)>`, so different message types can
+//! share the same RocksDB instance without collisions.
+
 use std::iter::zip;
 
 use librevault_core::indexer::reference::{ReferenceExt, ReferenceMaker};
@@ -6,20 +13,33 @@ use prost::Message;
 use rocksdb::{IteratorMode, PrefixRange, ReadOptions, DB};
 use tracing::trace;
 
+/// Generic CRUD operations for a Protobuf message type stored in RocksDB.
+///
+/// Implement this trait by supplying [`db`](Self::db) and [`prefix`](Self::prefix).
+/// All other methods are provided as defaults.
 pub trait RocksDBObjectCRUD<T: Default + Message + ReferenceMaker> {
+    /// Return a reference to the shared RocksDB instance.
     fn db(&self) -> &DB;
 
+    /// Key prefix used to namespace this message type (e.g. `"bucket.chunk:"`).
     fn prefix(&self) -> String;
 
+    /// Build the full RocksDB key for an entity: `<prefix><hex(refh)>`.
     fn key_for_entity(&self, refh: &ReferenceHash) -> String {
         self.prefix() + &refh.hex()
     }
 
+    /// Fetch and decode a single entity by its reference hash.  Returns `None`
+    /// when the key is not present in the database.
     fn get_entity(&self, refh: &ReferenceHash) -> Option<T> {
         let obj = self.db().get(self.key_for_entity(refh)).unwrap()?;
         Some(T::decode(&*obj).unwrap())
     }
 
+    /// Fetch multiple entities in a single `multi_get` call.
+    ///
+    /// Returns a parallel vector of `(hash, Option<entity>)` pairs in the same
+    /// order as `refh`.  Missing entries produce `None`.
     fn get_entity_bulk(&self, refh: &[ReferenceHash]) -> Vec<(ReferenceHash, Option<T>)> {
         let key_iter = refh.iter().map(|hash| self.key_for_entity(hash));
 
@@ -36,6 +56,7 @@ pub trait RocksDBObjectCRUD<T: Default + Message + ReferenceMaker> {
         zip(refh.into_iter().cloned(), all_chunks).collect()
     }
 
+    /// Serialize `obj`, write it to RocksDB, and return its reference hash.
     fn put_entity(&self, obj: &T) -> ReferenceHash {
         let (obj_s, obj_refh) = obj.reference();
         self.db()
@@ -48,6 +69,7 @@ pub trait RocksDBObjectCRUD<T: Default + Message + ReferenceMaker> {
         obj_refh
     }
 
+    /// Scan all entities under [`prefix`](Self::prefix) and return them decoded.
     fn get_all_entities(&self) -> Vec<T> {
         let mut opts = ReadOptions::default();
         opts.set_prefix_same_as_start(true);

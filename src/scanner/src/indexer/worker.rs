@@ -1,3 +1,15 @@
+//! Per-file indexing worker.
+//!
+//! [`run_indexer_task`] is the unit of work executed by `IndexerPool`.  For
+//! each file it:
+//! 1. Reads [`ObjectMetadata`] from the filesystem.
+//! 2. For regular files, splits content into CDC chunks
+//!    (min 128 KiB / avg 512 KiB / max 2 MiB) using FastCDC.
+//! 3. Deduplicates chunks against the materialized folder via plaintext hash
+//!    lookup (in-task cache → SQLite → new chunk).
+//! 4. Builds a [`DataStream`] referencing the chunk list.
+//! 5. Sends an [`IndexingTaskResult`] back to the bucket indexer.
+
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, BufReader};
@@ -19,6 +31,9 @@ const MIN_SIZE: u32 = 128 * 1024;
 const AVG_SIZE: u32 = 512 * 1024;
 const MAX_SIZE: u32 = 2 * 1024 * 1024;
 
+/// Entry point called by `IndexerPool::run`.
+///
+/// Wraps [`do_index`] with a tracing span and logs warnings on failure.
 pub async fn run_indexer_task(wrapped: WrappedIndexingTask) {
     let span = span!(
         Level::INFO,

@@ -1,3 +1,13 @@
+//! Bucket — the root actor for one synchronized folder.
+//!
+//! A bucket owns:
+//! - A [`DirectoryWatcherHandle`] that monitors the folder for changes.
+//! - A [`BucketIndexerHandle`] that indexes files and builds snapshots.
+//! - RocksDB-backed stores for snapshots, objects, datastreams, and chunks.
+//! - A [`MaterializedFolder`] that tracks which chunks are available on disk.
+//!
+//! External code interacts with a bucket through [`BucketHandle`].
+
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -18,15 +28,19 @@ use crate::object_storage::ObjectMetadataStorage;
 use crate::rdb::RocksDBObjectCRUD;
 use crate::snapshot_storage::SnapshotStorage;
 
+/// Commands that can be sent to a bucket task.
 pub enum BucketCmd {
+    /// Walk every file in the bucket root and submit an [`IndexingTask`] for each.
     ReindexAll,
 }
 
+/// Public handle to a running bucket task.
 pub struct BucketHandle {
     pub cmd_tx: mpsc::Sender<BucketCmd>,
 }
 
 impl BucketHandle {
+    /// Trigger a full re-index of the bucket root directory.
     pub async fn reindex_all(&self) {
         let _ = self.cmd_tx.send(BucketCmd::ReindexAll).await;
     }
@@ -42,6 +56,10 @@ struct BucketState {
     _watcher: DirectoryWatcherHandle,
 }
 
+/// Initialize all per-bucket stores and spawn the bucket task.
+///
+/// Returns a [`BucketHandle`] for sending commands.  The task runs until the
+/// handle is dropped (channel closed).
 pub async fn spawn_bucket(
     db: Arc<DB>,
     rdb: Arc<DatabaseConnection>,

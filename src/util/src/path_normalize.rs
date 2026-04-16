@@ -1,3 +1,10 @@
+//! Path normalization functions for cross-platform path consistency.
+//!
+//! These are the free-function equivalents of `librevault_core::path::PointerPath`.
+//! They produce the same normalized UTF-8 byte sequences but operate without
+//! the newtype wrapper, which makes them easier to use in contexts that need
+//! raw `Vec<u8>`.
+
 use log::trace;
 use path_slash::{PathBufExt, PathExt};
 use std::fmt::{Display, Formatter};
@@ -29,6 +36,12 @@ impl Display for NormalizationError {
     }
 }
 
+/// Convert an absolute path to a portable UTF-8 byte sequence relative to `root`.
+///
+/// 1. Strip the `root` prefix.
+/// 2. Replace OS-specific separators with `/`.
+/// 3. If `normalize_unicode` is `true`, apply NFC normalization.
+/// 4. Trim leading and trailing `/` characters.
 pub fn normalize(
     path: impl AsRef<Path>,
     root: impl AsRef<Path>,
@@ -52,6 +65,9 @@ pub fn normalize(
     Ok(normalized.into_bytes())
 }
 
+/// Reconstruct a platform-native [`PathBuf`] from a normalized byte sequence.
+///
+/// If `root` is `Some`, prepend it; otherwise return only the relative path.
 pub fn denormalize(
     path: impl Into<Vec<u8>>,
     root: Option<&Path>,

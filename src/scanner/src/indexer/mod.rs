@@ -1,3 +1,16 @@
+//! Indexing pipeline types: tasks, policies, and the event emitted when a
+//! snapshot is assembled.
+//!
+//! # Flow
+//!
+//! 1. Caller submits [`IndexingTask`]s to [`BucketIndexerHandle`](bucket::BucketIndexerHandle).
+//! 2. Each task is executed by an [`IndexerPool`](pool::IndexerPool) worker
+//!    ([`worker::run_indexer_task`]).
+//! 3. Completed [`IndexingTaskResult`]s are gathered into a
+//!    [`SnapshotTaskGroup`](bucket); once the group is finalized a
+//!    [`Snapshot`] is built and emitted as
+//!    [`IndexingEvent::SnapshotCreated`].
+
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -11,16 +24,23 @@ pub mod bucket;
 pub mod pool;
 pub mod worker;
 
+/// How an [`IndexingTask`] relates to previous snapshots.
 #[derive(Clone)]
 pub enum Policy {
+    /// No parent snapshot — produce a standalone (full) snapshot.
     Orphan,
+    /// Incremental snapshot whose parent is the given reference hash.
     SnapshotParent(ReferenceHash),
 }
 
+/// A request to index one filesystem entry.
 #[derive(Clone)]
 pub struct IndexingTask {
+    /// Relationship to existing snapshots.
     pub policy: Policy,
+    /// Absolute path to the file or directory to index.
     pub path: PathBuf,
+    /// Bucket root; used to compute the relative [`PointerPath`](librevault_core::path::PointerPath).
     pub root: PathBuf,
 }
 
@@ -54,8 +74,10 @@ pub(crate) struct IndexingTaskResult {
     pub(crate) datastreams: Vec<DataStream>,
 }
 
+/// Events emitted by the bucket indexer once a group of tasks is complete.
 #[derive(Debug)]
 pub enum IndexingEvent {
+    /// A full snapshot was assembled from one or more completed indexing tasks.
     SnapshotCreated {
         snapshot: Snapshot,
         objects: Vec<ObjectMetadata>,

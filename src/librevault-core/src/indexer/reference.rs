@@ -17,8 +17,11 @@ fn blake3_multihash(data: &[u8]) -> Vec<u8> {
     out
 }
 
+/// Extension methods on [`ReferenceHash`] for constructing and displaying hashes.
 pub trait ReferenceExt {
+    /// Hash `serialized` with BLAKE3-256 and wrap it as a multihash.
     fn from_serialized(serialized: &[u8]) -> Self;
+    /// Return the multihash bytes as a lowercase hex string.
     fn hex(&self) -> String;
 }
 
@@ -34,7 +37,16 @@ impl ReferenceExt for ReferenceHash {
     }
 }
 
+/// Blanket trait that gives any Prost [`Message`] the ability to produce its own
+/// content-addressable reference.
+///
+/// Implementors simply add `impl ReferenceMaker for MyMessage {}` — the
+/// default body serializes the message and hashes it via [`ReferenceExt`].
 pub trait ReferenceMaker: Message + Sized {
+    /// Serialize `self` to bytes and compute its [`ReferenceHash`].
+    ///
+    /// Returns `(serialized_bytes, reference_hash)` so callers can store both
+    /// without double-encoding.
     fn reference(&self) -> (Vec<u8>, ReferenceHash) {
         let serialized = self.encode_to_vec();
         let reference = ReferenceHash::from_serialized(&serialized);

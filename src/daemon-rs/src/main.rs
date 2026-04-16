@@ -1,3 +1,15 @@
+//! `daemon-rs` — Librevault daemon entry point.
+//!
+//! This crate is a thin shell that:
+//! 1. Prints the startup banner.
+//! 2. Initializes structured logging via `tracing-subscriber`.
+//! 3. Resolves the platform config directory and creates it if absent.
+//! 4. Loads [`settings::ConfigManager`] from `config.toml`.
+//! 5. Runs the Tokio event loop until Ctrl-C.
+//!
+//! Most daemon logic lives in the `scanner` crate; this binary will wire
+//! scanner, p2p, and future components together as development progresses.
+
 use directories::ProjectDirs;
 use std::sync::Arc;
 use tracing::{debug, info};

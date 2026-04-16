@@ -1,3 +1,5 @@
+//! RocksDB storage for [`ObjectMetadata`] messages (`"bucket.object:"` prefix).
+
 use std::sync::Arc;
 
 use librevault_core::proto::{ObjectMetadata, ReferenceHash};
@@ -5,6 +7,7 @@ use rocksdb::DB;
 
 use crate::rdb::RocksDBObjectCRUD;
 
+/// Storage for [`ObjectMetadata`] objects keyed by their reference hash.
 pub struct ObjectMetadataStorage {
     db: Arc<DB>,
 }
