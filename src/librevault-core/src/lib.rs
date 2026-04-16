@@ -13,6 +13,7 @@
 //! - [`proto`] — Prost-generated Protobuf types (meta v2, protocol v1,
 //!   internal v2, controller v1).
 
+pub mod chunk;
 pub mod encryption;
 pub mod indexer;
 pub mod path;

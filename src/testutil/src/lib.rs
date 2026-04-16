@@ -13,8 +13,14 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
+use std::sync::Mutex;
 
+use async_trait::async_trait;
 use ed25519_dalek_fiat::{PublicKey, SecretKey};
+use librevault_core::chunk::{
+    ChunkLocationHint, ChunkProvider, ChunkSink, ChunkStorageError, QueryResult,
+};
+use librevault_core::proto::ReferenceHash;
 use librevault_core::secret::Secret;
 use sha3::{Digest, Sha3_256};
 
@@ -111,12 +117,21 @@ fn collect_recursive(root: &Path, dir: &Path, out: &mut HashMap<String, Vec<u8>>
 
 /// A simple in-memory chunk store keyed by raw reference-hash bytes.
 ///
-/// Does **not** implement `scanner::chunkstorage::ChunkProvider` — scanner
-/// integration tests should add that `impl` locally, since `ChunkProvider`
-/// lives in the `scanner` crate and `testutil` must not depend on it.
-#[derive(Default)]
+/// Implements both [`ChunkProvider`] and [`ChunkSink`] from `librevault-core`
+/// so tests can pre-populate it via `ChunkSink` and have the assembler (or any
+/// other consumer) read from it via `ChunkProvider` — without touching RocksDB.
+///
+/// Note: this store does **not** verify hashes on [`ChunkSink::put`] — that is
+/// intentional for tests that need to inject arbitrary bytes.  Production
+/// adapters (`EncStorage`, etc.) must always verify.
 pub struct InMemoryChunkStore {
-    chunks: HashMap<Vec<u8>, Vec<u8>>,
+    chunks: Mutex<HashMap<Vec<u8>, Vec<u8>>>,
+}
+
+impl Default for InMemoryChunkStore {
+    fn default() -> Self {
+        Self { chunks: Mutex::new(HashMap::new()) }
+    }
 }
 
 impl InMemoryChunkStore {
@@ -124,20 +139,44 @@ impl InMemoryChunkStore {
         Self::default()
     }
 
-    pub fn put(&mut self, key: Vec<u8>, data: Vec<u8>) {
-        self.chunks.insert(key, data);
-    }
-
-    pub fn get(&self, key: &[u8]) -> Option<&Vec<u8>> {
-        self.chunks.get(key)
+    /// Insert a chunk directly, bypassing the async trait — useful for test
+    /// fixture setup.
+    pub fn insert(&self, key: Vec<u8>, data: Vec<u8>) {
+        self.chunks.lock().unwrap().insert(key, data);
     }
 
     pub fn len(&self) -> usize {
-        self.chunks.len()
+        self.chunks.lock().unwrap().len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.chunks.is_empty()
+        self.chunks.lock().unwrap().is_empty()
+    }
+}
+
+#[async_trait]
+impl ChunkProvider for InMemoryChunkStore {
+    async fn get(
+        &self,
+        hash: &ReferenceHash,
+        _hint: Option<ChunkLocationHint>,
+    ) -> Result<QueryResult, ChunkStorageError> {
+        match self.chunks.lock().unwrap().get(hash.as_ref()) {
+            Some(data) => Ok(QueryResult { chunk: data.clone(), hint: ChunkLocationHint::Empty }),
+            None => Err(ChunkStorageError::ChunkNotFound),
+        }
+    }
+}
+
+#[async_trait]
+impl ChunkSink for InMemoryChunkStore {
+    async fn put(&self, hash: &ReferenceHash, data: Vec<u8>) -> Result<(), ChunkStorageError> {
+        self.chunks.lock().unwrap().insert(hash.as_ref().to_vec(), data);
+        Ok(())
+    }
+
+    async fn has(&self, hash: &ReferenceHash) -> Result<bool, ChunkStorageError> {
+        Ok(self.chunks.lock().unwrap().contains_key(hash.as_ref()))
     }
 }
 

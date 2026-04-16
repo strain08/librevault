@@ -8,3 +8,4 @@ publish = false
 librevault-core = { path = "../librevault-core" }
 ed25519-dalek-fiat = "0.1.0"
 sha3 = "0.11.0"
+async-trait = "0.1"

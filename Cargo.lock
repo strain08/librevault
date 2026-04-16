@@ -2868,6 +2868,7 @@ name = "librevault-core"
 version = "0.1.0"
 dependencies = [
  "aes-gcm-siv",
+ "async-trait",
  "blake3",
  "bs58",
  "ed25519",
@@ -2883,6 +2884,7 @@ dependencies = [
  "serde",
  "sha3",
  "tempfile",
+ "thiserror",
  "tonic",
  "tonic-build",
  "tracing",
@@ -2894,6 +2896,7 @@ dependencies = [
 name = "librevault-testutil"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "ed25519-dalek-fiat",
  "librevault-core",
  "sha3",
