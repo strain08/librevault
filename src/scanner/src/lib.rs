@@ -5,6 +5,7 @@
 
 pub mod bucket;
 pub mod chunkstorage;
+pub mod path_index;
 pub mod datastream_storage;
 pub mod directory_watcher;
 pub mod identity;

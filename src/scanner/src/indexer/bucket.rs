@@ -23,7 +23,8 @@ use crate::chunkstorage::materialized::MaterializedFolder;
 use crate::datastream_storage::DataStreamStorage;
 use crate::indexer::pool::IndexerPool;
 use crate::indexer::{
-    IndexingEvent, IndexingTask, IndexingTaskResult, IndexingTaskRoutingInfo, WrappedIndexingTask,
+    IndexingEvent, IndexingTask, IndexingTaskResult, IndexingTaskRoutingInfo, Policy,
+    WrappedIndexingTask,
 };
 
 struct SnapshotTaskGroup {
@@ -100,7 +101,11 @@ async fn run_bucket_indexer(
                 let group_id = if !groups_a.is_empty() {
                     *groups_a.front().unwrap()
                 } else {
-                    let group_id = groups.insert(SnapshotTaskGroup::new(None));
+                    let parent = match &task.policy {
+                        Policy::Orphan => None,
+                        Policy::SnapshotParent(h) => Some(h.clone()),
+                    };
+                    let group_id = groups.insert(SnapshotTaskGroup::new(parent));
                     groups_a.push_back(group_id);
                     group_id
                 };
@@ -145,9 +150,13 @@ async fn run_bucket_indexer(
                         objects.len(), chunks.len(), datastreams.len()
                     );
 
+                    let (parents, snapshot_type) = match group.parent {
+                        None => (vec![], snapshot::Type::Full as i32),
+                        Some(h) => (vec![h], snapshot::Type::Delta as i32),
+                    };
                     let snapshot = Snapshot {
-                        parents: vec![],
-                        r#type: snapshot::Type::Full as i32,
+                        parents,
+                        r#type: snapshot_type,
                         object_md: objects.iter().map(|o| o.reference().1).collect(),
                         datastream: datastreams.iter().map(|d| d.reference().1).collect(),
                     };

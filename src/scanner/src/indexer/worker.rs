@@ -19,13 +19,14 @@ use fastcdc::v2020::StreamCDC;
 use librevault_core::indexer::chunk_metadata::ChunkMetadataIndexer;
 use librevault_core::indexer::object_metadata::ObjectMetadataIndexer;
 use librevault_core::indexer::reference::ReferenceMaker;
+use librevault_core::path::PointerPath;
 use librevault_core::proto::object_metadata::ObjectType;
 use librevault_core::proto::{ChunkMetadata, DataStream, ObjectMetadata, ReferenceHash};
 use tracing::{debug, span, warn, Level};
 
 use crate::chunkstorage::materialized::MaterializedFolder;
 use crate::datastream_storage::DataStreamStorage;
-use crate::indexer::{IndexingTaskResult, WrappedIndexingTask};
+use crate::indexer::{IndexingTaskKind, IndexingTaskResult, WrappedIndexingTask};
 
 const MIN_SIZE: u32 = 128 * 1024;
 const AVG_SIZE: u32 = 512 * 1024;
@@ -51,6 +52,23 @@ pub async fn run_indexer_task(wrapped: WrappedIndexingTask) {
 async fn do_index(wrapped: WrappedIndexingTask) -> io::Result<()> {
     let WrappedIndexingTask { routing_info, task, ms, dss } = wrapped;
     let result_tx = routing_info.result_tx.clone();
+
+    // Deletion records don't touch the filesystem — build the ObjectMetadata
+    // directly from the path and return immediately.
+    if task.kind == IndexingTaskKind::Delete {
+        let path_bytes = PointerPath::from_path(&task.path, &task.root, true)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("{e:?}")))?
+            .into_vec();
+        let object = ObjectMetadata {
+            r#type: ObjectType::Deleted as i32,
+            path: path_bytes,
+            ..Default::default()
+        };
+        let result =
+            IndexingTaskResult { routing_info, object, chunks: vec![], datastreams: vec![] };
+        let _ = result_tx.send(result).await;
+        return Ok(());
+    }
 
     let mut object = ObjectMetadata::from_path(&task.path, &task.root, true)
         .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("{e:?}")))?;

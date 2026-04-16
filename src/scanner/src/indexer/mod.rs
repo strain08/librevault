@@ -33,9 +33,21 @@ pub enum Policy {
     SnapshotParent(ReferenceHash),
 }
 
-/// A request to index one filesystem entry.
+/// What the worker should do with the path.
+#[derive(Clone, PartialEq, Eq)]
+pub enum IndexingTaskKind {
+    /// Read and chunk the file, producing a normal [`ObjectMetadata`].
+    Index,
+    /// The file has been deleted — produce a deletion [`ObjectMetadata`] record
+    /// without touching the filesystem.
+    Delete,
+}
+
+/// A request to index (or record the deletion of) one filesystem entry.
 #[derive(Clone)]
 pub struct IndexingTask {
+    /// Whether to index content or record a deletion.
+    pub kind: IndexingTaskKind,
     /// Relationship to existing snapshots.
     pub policy: Policy,
     /// Absolute path to the file or directory to index.

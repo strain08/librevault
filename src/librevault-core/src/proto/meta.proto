@@ -38,6 +38,7 @@ message ObjectMetadata {
     FILE = 0;
     DIRECTORY = 1;
     SYMLINK = 2;
+    DELETED = 3;
   }
   ObjectType type = 1;
 

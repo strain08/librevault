@@ -15,7 +15,7 @@ use scanner::chunkstorage::materialized::MaterializedFolder;
 use scanner::datastream_storage::DataStreamStorage;
 use scanner::indexer::bucket::spawn_bucket_indexer;
 use scanner::indexer::pool::IndexerPool;
-use scanner::indexer::{IndexingEvent, IndexingTask, Policy};
+use scanner::indexer::{IndexingEvent, IndexingTask, IndexingTaskKind, Policy};
 use scanner::object_storage::ObjectMetadataStorage;
 use sea_orm::{ConnectOptions, Database};
 use tempfile::TempDir;
@@ -73,6 +73,7 @@ async fn run_indexer(
         indexer
             .cmd_tx
             .send(IndexingTask {
+                kind: IndexingTaskKind::Index,
                 policy: Policy::Orphan,
                 root: sync_dir.to_path_buf(),
                 path,
