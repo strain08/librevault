@@ -1,0 +1,10 @@
+[package]
+name = "librevault-testutil"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+librevault-core = { path = "../librevault-core" }
+ed25519-dalek-fiat = "0.1.0"
+sha3 = "0.11.0"

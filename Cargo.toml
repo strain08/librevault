@@ -6,6 +6,7 @@ members = [
     "src/librevault-core",
     "src/scanner",
     "src/migration",
+    "src/testutil",
 ]
 
 [profile.release]

@@ -31,21 +31,10 @@ use sea_orm::{ConnectOptions, Database, DatabaseConnection};
 use tokio::time::sleep;
 use tracing::{debug, info};
 
-use crate::bucket::spawn_bucket;
-use crate::identity::IdentityKeeper;
-use crate::indexer::pool::IndexerPool;
-
-mod bucket;
-mod chunkstorage;
-mod datastream_storage;
-mod directory_watcher;
-mod identity;
-mod indexer;
-pub(crate) mod object_storage;
-mod p2p;
-mod rdb;
-mod snapshot_storage;
-mod sqlentity;
+use scanner::bucket::spawn_bucket;
+use scanner::identity::IdentityKeeper;
+use scanner::indexer::pool::IndexerPool;
+use scanner::p2p;
 
 async fn make_snapshot(db: Arc<DB>, rdb: Arc<DatabaseConnection>) {
     let pool = Arc::new(IndexerPool::new());
