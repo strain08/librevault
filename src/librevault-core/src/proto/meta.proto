@@ -74,8 +74,16 @@ message ObjectMetadata {
   // Win: dwFileAttributes
   optional uint32 file_attributes = 10;
 
-  // DataStream reference.
-  optional ReferenceHash stream = 11;
+  // File content: either a reference to a DataStream (chunked files), an
+  // encrypted inline blob (tiny files < inline_threshold), or absent (empty
+  // files and non-file objects).
+  oneof content {
+    // Chunked file: reference to the DataStream record in the index.
+    ReferenceHash stream_ref = 11;
+    // Tiny file: AES-GCM-SIV encrypted content stored directly in metadata.
+    // Avoids a separate BlockRequest round-trip for files below inline_threshold (default 1 KiB).
+    EncryptedData inline_data = 12;
+  }
 
   /// Extended attributes
   //pub attr_streams: Vec<Attribute>,

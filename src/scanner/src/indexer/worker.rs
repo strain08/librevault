@@ -12,16 +12,20 @@
 
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{self, BufReader};
+use std::io::{self, BufReader, Read};
 use std::sync::Arc;
 
 use fastcdc::v2020::StreamCDC;
+use librevault_core::encryption::{EncryptedDataExt, Initialize};
 use librevault_core::indexer::chunk_metadata::ChunkMetadataIndexer;
 use librevault_core::indexer::object_metadata::ObjectMetadataIndexer;
 use librevault_core::indexer::reference::ReferenceMaker;
 use librevault_core::path::PointerPath;
-use librevault_core::proto::object_metadata::ObjectType;
-use librevault_core::proto::{ChunkMetadata, DataStream, ObjectMetadata, ReferenceHash};
+use librevault_core::proto::encryption_metadata::{AesGcmSivAlgorithm, Algorithm};
+use librevault_core::proto::object_metadata::{Content, ObjectType};
+use librevault_core::proto::{
+    ChunkMetadata, DataStream, EncryptedData, EncryptionMetadata, ObjectMetadata, ReferenceHash,
+};
 use tracing::{debug, span, warn, Level};
 
 use crate::chunkstorage::materialized::MaterializedFolder;
@@ -31,6 +35,20 @@ use crate::indexer::{IndexingTaskKind, IndexingTaskResult, WrappedIndexingTask};
 const MIN_SIZE: u32 = 128 * 1024;
 const AVG_SIZE: u32 = 512 * 1024;
 const MAX_SIZE: u32 = 2 * 1024 * 1024;
+
+// Files strictly below this size are encrypted and stored inline inside
+// ObjectMetadata rather than being chunked (P10).  Default: 1 KiB.
+const INLINE_THRESHOLD: u64 = 1024;
+
+/// Raw file content returned from the blocking read task.
+enum RawFileContent {
+    /// File is empty — no content stored.
+    Empty,
+    /// File is below `INLINE_THRESHOLD` — plaintext bytes to encrypt inline.
+    Inline(Vec<u8>),
+    /// File is at or above `INLINE_THRESHOLD` — CDC chunk data.
+    Chunked(Vec<Vec<u8>>),
+}
 
 /// Entry point called by `IndexerPool::run`.
 ///
@@ -79,32 +97,66 @@ async fn do_index(wrapped: WrappedIndexingTask) -> io::Result<()> {
     if object.r#type == ObjectType::File as i32 {
         let path = task.path.clone();
 
-        // Phase 1: read file and chunk it in a blocking thread (sync I/O + CPU)
-        let raw_chunks: Vec<Vec<u8>> = tokio::task::spawn_blocking(move || -> io::Result<Vec<Vec<u8>>> {
-            let file = File::open(&path)?;
-            let reader = BufReader::new(file);
-            let chunker = StreamCDC::new(reader, MIN_SIZE, AVG_SIZE, MAX_SIZE);
-            chunker
-                .map(|c| c.map(|c| c.data).map_err(|e| io::Error::new(io::ErrorKind::Other, e)))
-                .collect()
-        })
-        .await
-        .map_err(|e| io::Error::new(io::ErrorKind::Other, e))??;
+        // Phase 1: read file in a blocking thread; dispatch on size (P10).
+        let raw_content =
+            tokio::task::spawn_blocking(move || -> io::Result<RawFileContent> {
+                let file = File::open(&path)?;
+                let size = file.metadata()?.len();
 
-        // Phase 2: process chunks — hash lookups are async (SeaORM)
-        let mut cache = HashMap::with_capacity(raw_chunks.len().max(1));
-        let mut chunk_mds = Vec::with_capacity(raw_chunks.len());
-        for chunk_data in &raw_chunks {
-            let chunk_md = make_chunk(chunk_data, &ms, &dss, &mut cache).await;
-            chunk_mds.push(chunk_md);
+                if size == 0 {
+                    return Ok(RawFileContent::Empty);
+                }
+
+                if size < INLINE_THRESHOLD {
+                    let mut buf = Vec::with_capacity(size as usize);
+                    BufReader::new(file).read_to_end(&mut buf)?;
+                    return Ok(RawFileContent::Inline(buf));
+                }
+
+                let reader = BufReader::new(file);
+                let chunker = StreamCDC::new(reader, MIN_SIZE, AVG_SIZE, MAX_SIZE);
+                let chunk_data = chunker
+                    .map(|c| {
+                        c.map(|c| c.data).map_err(|e| io::Error::new(io::ErrorKind::Other, e))
+                    })
+                    .collect::<io::Result<Vec<_>>>()?;
+                Ok(RawFileContent::Chunked(chunk_data))
+            })
+            .await
+            .map_err(|e| io::Error::new(io::ErrorKind::Other, e))??;
+
+        // Phase 2: process the raw content — hash lookups are async (SeaORM).
+        match raw_content {
+            RawFileContent::Empty => {
+                // content oneof left absent; no chunks or datastreams emitted.
+            }
+            RawFileContent::Inline(plaintext) => {
+                // Encrypt the whole file as a self-contained blob stored in the
+                // ObjectMetadata record.  Key is a placeholder ([0u8;32]) until
+                // the folder Secret is threaded through in Phase 1.4.
+                let enc_meta = EncryptionMetadata {
+                    kid: 0,
+                    algorithm: Some(Algorithm::AesGcmSiv(AesGcmSivAlgorithm::initialize())),
+                };
+                let enc_data = EncryptedData::encrypt(&plaintext, &[0u8; 32], enc_meta);
+                object.content = Some(Content::InlineData(enc_data));
+            }
+            RawFileContent::Chunked(raw_chunks) => {
+                let mut cache = HashMap::with_capacity(raw_chunks.len().max(1));
+                let mut chunk_mds = Vec::with_capacity(raw_chunks.len());
+                for chunk_data in &raw_chunks {
+                    let chunk_md = make_chunk(chunk_data, &ms, &dss, &mut cache).await;
+                    chunk_mds.push(chunk_md);
+                }
+
+                let datastream = DataStream {
+                    chunk_md: chunk_mds.iter().map(|c| c.reference().1).collect(),
+                };
+                object.content = Some(Content::StreamRef(datastream.reference().1));
+                chunks.extend(chunk_mds);
+                datastreams.push(datastream);
+            }
         }
-
-        let datastream = DataStream {
-            chunk_md: chunk_mds.iter().map(|c| c.reference().1).collect(),
-        };
-        object.stream = Some(datastream.reference().1);
-        chunks.extend(chunk_mds);
-        datastreams.push(datastream);
     }
 
     let result = IndexingTaskResult { routing_info, object, chunks, datastreams };

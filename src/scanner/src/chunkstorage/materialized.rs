@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use librevault_core::path::PointerPath;
-use librevault_core::proto::object_metadata::ObjectType;
+use librevault_core::proto::object_metadata::{Content, ObjectType};
 use librevault_core::proto::{ChunkMetadata, DataStream, ReferenceHash};
 use rocksdb::DB;
 use sea_orm::{
@@ -132,7 +132,11 @@ impl MaterializedFolder {
         let object_path: PointerPath = object_md.path.into();
 
         if object_md.r#type == ObjectType::File as i32 {
-            let datastream_ref = object_md.stream.unwrap();
+            let datastream_ref = match object_md.content {
+                Some(Content::StreamRef(r)) => r,
+                // Empty or inline file — no chunks to materialize.
+                _ => return,
+            };
             let datastream: DataStream = self.dss.get_entity(&datastream_ref).unwrap();
             let all_chunks = self.dss.get_chunk_md_bulk(&datastream.chunk_md);
 

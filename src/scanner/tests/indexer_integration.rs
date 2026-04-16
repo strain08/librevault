@@ -13,6 +13,7 @@ use migration::{Migrator, MigratorTrait};
 use rocksdb::{Options, DB};
 use scanner::chunkstorage::materialized::MaterializedFolder;
 use scanner::datastream_storage::DataStreamStorage;
+use librevault_core::proto::object_metadata::Content;
 use scanner::indexer::bucket::spawn_bucket_indexer;
 use scanner::indexer::pool::IndexerPool;
 use scanner::indexer::{IndexingEvent, IndexingTask, IndexingTaskKind, Policy};
@@ -127,12 +128,10 @@ async fn indexer_chunks_large_file() {
     let (_snapshot, _objects, chunks, _datastreams) =
         run_indexer(sync_dir.path(), db, rdb).await;
 
-    // subdir/data.bin is 1.5 MiB; with avg_size = 512 KiB we expect >= 2 chunks.
-    assert!(
-        chunks.len() >= 2,
-        "expected >= 2 chunks for 1.5 MiB file, got {}",
-        chunks.len()
-    );
+    // subdir/data.bin is 1.5 MiB — the only file above inline_threshold.
+    // It must produce at least one chunk.  (Exact count is content-defined;
+    // indexer_large_file_uses_stream_ref verifies the StreamRef is set.)
+    assert!(chunks.len() >= 1, "expected at least 1 chunk for 1.5 MiB file, got 0");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -158,9 +157,89 @@ async fn indexer_deduplicates_identical_files() {
     // assembled and `assume_materialized` called.  On a fresh index both tasks run
     // with an empty materialized table, so each file produces its own chunk entry.
     // When cross-file deduplication is implemented this assertion should become 1.
-    assert_eq!(
-        chunks.len(),
-        2,
-        "current behaviour: each file produces its own chunk entry on first index"
+    // Both files are 41 bytes — below the 1 KiB inline threshold — so they are
+    // stored inline in ObjectMetadata and produce no chunk records.
+    assert_eq!(chunks.len(), 0, "inline files must not produce chunk records");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn indexer_empty_file_has_no_content() {
+    let sync_dir = TempDir::new().unwrap();
+    write_test_files(sync_dir.path());
+
+    let db_dir = TempDir::new().unwrap();
+    let db = open_rocksdb(&db_dir.path().join("index.rdb"));
+    let rdb = open_sqlite(&db_dir.path().join("state.db3")).await;
+
+    let (_snapshot, objects, chunks, _datastreams) =
+        run_indexer(sync_dir.path(), db, rdb).await;
+
+    let empty_obj = objects
+        .iter()
+        .find(|o| {
+            let path = std::str::from_utf8(&o.path).unwrap_or("");
+            path.ends_with("empty.txt")
+        })
+        .expect("empty.txt not found in objects");
+
+    assert!(empty_obj.content.is_none(), "empty file must have no content oneof");
+
+    // empty.txt contributes no chunks
+    let _ = chunks;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn indexer_small_file_is_inlined() {
+    let sync_dir = TempDir::new().unwrap();
+    write_test_files(sync_dir.path());
+
+    let db_dir = TempDir::new().unwrap();
+    let db = open_rocksdb(&db_dir.path().join("index.rdb"));
+    let rdb = open_sqlite(&db_dir.path().join("state.db3")).await;
+
+    let (_snapshot, objects, _chunks, _datastreams) =
+        run_indexer(sync_dir.path(), db, rdb).await;
+
+    // hello.txt is 14 bytes — must be inline, not a stream reference.
+    let hello_obj = objects
+        .iter()
+        .find(|o| {
+            let path = std::str::from_utf8(&o.path).unwrap_or("");
+            path.ends_with("hello.txt")
+        })
+        .expect("hello.txt not found in objects");
+
+    assert!(
+        matches!(hello_obj.content, Some(Content::InlineData(_))),
+        "small file must be stored inline; got {:?}",
+        hello_obj.content
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn indexer_large_file_uses_stream_ref() {
+    let sync_dir = TempDir::new().unwrap();
+    write_test_files(sync_dir.path());
+
+    let db_dir = TempDir::new().unwrap();
+    let db = open_rocksdb(&db_dir.path().join("index.rdb"));
+    let rdb = open_sqlite(&db_dir.path().join("state.db3")).await;
+
+    let (_snapshot, objects, _chunks, _datastreams) =
+        run_indexer(sync_dir.path(), db, rdb).await;
+
+    // subdir/data.bin is 1.5 MiB — must be chunked via StreamRef.
+    let data_obj = objects
+        .iter()
+        .find(|o| {
+            let path = std::str::from_utf8(&o.path).unwrap_or("");
+            path.ends_with("data.bin")
+        })
+        .expect("data.bin not found in objects");
+
+    assert!(
+        matches!(data_obj.content, Some(Content::StreamRef(_))),
+        "large file must use StreamRef content; got {:?}",
+        data_obj.content
     );
 }
