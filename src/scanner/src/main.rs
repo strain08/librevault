@@ -5,40 +5,38 @@
 //! | Command | Description |
 //! |---------|-------------|
 //! | `run` | Start the P2P swarm (libp2p). |
-//! | `make-snapshot` | Index the current directory and write a snapshot to RocksDB. |
-//! | `list-datastreams` | Dump all datastream keys from RocksDB. |
-//! | `list-snapshots` | Dump all snapshot keys from RocksDB. |
+//! | `make-snapshot` | Index the current directory and write a snapshot to `.librevault/`. |
+//! | `list-datastreams` | Dump all datastream keys from the current directory's RocksDB. |
+//! | `list-snapshots` | Dump all snapshot keys from the current directory's RocksDB. |
 //! | `identity generate [--force]` | Create or replace the persistent peer keypair. |
 //! | `identity print-peer-id` | Print the libp2p PeerId derived from the stored keypair. |
 //!
-//! Data is stored in the platform-specific config directory
+//! Global daemon state lives in the platform-specific config directory
 //! (`com.Librevault.Librevault Client`):
-//! - `rocksdb/` — RocksDB database (snapshots, objects, datastreams, chunks).
-//! - `data.db3` — SQLite database (materialized chunk locations).
 //! - `identity.bin` — libp2p keypair in protobuf encoding.
+//!
+//! Per-folder sync state lives inside the folder itself at `.librevault/`:
+//! - `index.rdb/` — RocksDB (snapshots, objects, datastreams).
+//! - `state.db3` — SQLite (materialized chunk locations).
 
-use std::fs;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
 use clap::{Parser, Subcommand};
 use directories::ProjectDirs;
-use migration::Migrator;
-use migration::MigratorTrait;
 use rocksdb::{DBCompressionType, IteratorMode, Options, PrefixRange, ReadOptions, DB};
-use sea_orm::{ConnectOptions, Database, DatabaseConnection};
 use tokio::time::sleep;
-use tracing::{debug, info};
+use tracing::info;
 
 use scanner::bucket::spawn_bucket;
 use scanner::identity::IdentityKeeper;
 use scanner::indexer::pool::IndexerPool;
 use scanner::p2p;
 
-async fn make_snapshot(db: Arc<DB>, rdb: Arc<DatabaseConnection>) {
+async fn make_snapshot() {
     let pool = Arc::new(IndexerPool::new());
-    let bucket = spawn_bucket(db, rdb, Path::new(".").to_path_buf(), pool).await;
+    let bucket = spawn_bucket(Path::new(".").to_path_buf(), pool).await;
     bucket.reindex_all().await;
     sleep(Duration::from_secs(60 * 10)).await;
 }
@@ -73,51 +71,28 @@ async fn main() {
     tracing_subscriber::fmt::init();
 
     let dirs = ProjectDirs::from("com", "Librevault", "Librevault Client").unwrap();
-    fs::create_dir_all(dirs.config_dir()).unwrap();
+    std::fs::create_dir_all(dirs.config_dir()).unwrap();
 
     info!("Config base path: {:?}", dirs.config_dir());
     let identity_path = dirs.config_dir().join("identity.bin");
     info!("Identity path: {identity_path:?}");
-    let rocksdb_path = dirs.config_dir().join("rocksdb");
-    info!("RocksDB database path: {rocksdb_path:?}");
-    let sqlite_path = dirs.config_dir().join("data.db3");
-    info!("SQLite database path: {sqlite_path:?}");
 
     let args = Cli::parse();
 
-    let db = {
-        let mut options = Options::default();
-        options.set_compression_type(DBCompressionType::Zstd);
-        options.create_if_missing(true);
-        Arc::new(DB::open(&options, rocksdb_path).unwrap())
-    };
-
-    let rdb = {
-        let _ = fs::OpenOptions::new()
-            .append(true)
-            .create(true)
-            .open(&sqlite_path);
-
-        let url = format!("sqlite:{}", sqlite_path.to_str().unwrap());
-        debug!("Opening SQLite database: {}", url);
-
-        let mut options = ConnectOptions::new(url);
-        options.sqlx_logging(false);
-
-        let db = Database::connect(options).await.unwrap();
-        Migrator::status(&db).await.unwrap();
-        Migrator::up(&db, None).await.unwrap();
-        Arc::new(db)
-    };
-
     match args.command {
         Commands::ListDatastreams => {
-            let mut opts = ReadOptions::default();
-            opts.set_prefix_same_as_start(true);
-            opts.set_iterate_range(PrefixRange("bucket.datastream:"));
+            // Open the per-bucket RocksDB for the current directory.
+            let rdb_path = Path::new(".").join(".librevault").join("index.rdb");
+            let mut opts = Options::default();
+            opts.set_compression_type(DBCompressionType::Zstd);
+            opts.create_if_missing(true);
+            let db = DB::open(&opts, rdb_path).unwrap();
+            let mut read_opts = ReadOptions::default();
+            read_opts.set_prefix_same_as_start(true);
+            read_opts.set_iterate_range(PrefixRange("bucket.datastream:"));
             let iter = db.iterator_opt(
                 IteratorMode::From("bucket.datastream:".as_bytes(), rocksdb::Direction::Forward),
-                opts,
+                read_opts,
             );
             for i in iter {
                 let v = i.unwrap().0;
@@ -125,12 +100,18 @@ async fn main() {
             }
         }
         Commands::ListSnapshots => {
-            let mut opts = ReadOptions::default();
-            opts.set_prefix_same_as_start(true);
-            opts.set_iterate_range(PrefixRange("bucket.snapshot:"));
+            // Open the per-bucket RocksDB for the current directory.
+            let rdb_path = Path::new(".").join(".librevault").join("index.rdb");
+            let mut opts = Options::default();
+            opts.set_compression_type(DBCompressionType::Zstd);
+            opts.create_if_missing(true);
+            let db = DB::open(&opts, rdb_path).unwrap();
+            let mut read_opts = ReadOptions::default();
+            read_opts.set_prefix_same_as_start(true);
+            read_opts.set_iterate_range(PrefixRange("bucket.snapshot:"));
             let iter = db.iterator_opt(
                 IteratorMode::From("bucket.snapshot:".as_bytes(), rocksdb::Direction::Forward),
-                opts,
+                read_opts,
             );
             for i in iter {
                 let v = i.unwrap().0;
@@ -138,7 +119,7 @@ async fn main() {
             }
         }
         Commands::MakeSnapshot => {
-            make_snapshot(db, rdb).await;
+            make_snapshot().await;
         }
         Commands::Identity(Identity::Generate { force }) => {
             if identity_path.exists() && !force {
