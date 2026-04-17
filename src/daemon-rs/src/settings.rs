@@ -14,11 +14,18 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use tracing::debug;
 
-/// Per-bucket configuration entry.
+/// One entry in the `[[buckets]]` TOML list.
+///
+/// This is the bootstrap-only seed format (Phase 1.9). On first startup these
+/// entries are imported into `registry.db3` and the TOML key is subsequently
+/// ignored (Phase 4.1).
 #[derive(Serialize, Deserialize, Clone, Debug)]
-pub struct BucketConfig {
-    /// Absolute path to the folder being synchronized.
+pub struct BucketEntry {
+    /// Absolute path to the folder being synchronised.
     pub path: PathBuf,
+    /// Folder secret string (e.g. `"A2..."`). Stored but not yet validated at
+    /// config-load time; validation happens when the bucket is spawned (Phase 2).
+    pub secret: String,
 }
 
 /// P2P network configuration.
@@ -34,8 +41,8 @@ pub struct P2PConfig {
 pub struct RootConfig {
     /// Human-readable name shown to peers (default: `"Librevault"`).
     pub client_name: String,
-    /// List of folders to synchronize.
-    pub buckets: Vec<BucketConfig>,
+    /// Bootstrap list of folders to synchronise.
+    pub buckets: Vec<BucketEntry>,
     /// P2P networking settings.
     pub p2p: P2PConfig,
 }
@@ -45,10 +52,8 @@ impl Default for RootConfig {
         RootConfig {
             client_name: "Librevault".to_string(),
             buckets: vec![],
-            p2p: {
-                P2PConfig {
-                    bind: vec!["0.0.0.0:0".parse().unwrap(), "[::]:0".parse().unwrap()],
-                }
+            p2p: P2PConfig {
+                bind: vec!["0.0.0.0:0".parse().unwrap(), "[::]:0".parse().unwrap()],
             },
         }
     }

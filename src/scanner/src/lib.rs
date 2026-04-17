@@ -1,7 +1,7 @@
-//! `scanner` library — exposes internals for integration tests.
+//! `scanner` — core sync library.
 //!
-//! All modules are declared here so that `scanner/tests/` can reference them
-//! as `scanner::module::Type`.  Production entry point lives in `main.rs`.
+//! All daemon logic lives here.  The `daemon-rs` binary is the production
+//! entry point; `scanner/tests/` uses this crate directly for integration tests.
 
 pub mod archive;
 pub mod assembler;

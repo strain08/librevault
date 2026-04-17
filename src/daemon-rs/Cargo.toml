@@ -5,10 +5,13 @@ edition = "2024"
 
 [dependencies]
 librevault_util = { path = "../util" }
+scanner = { path = "../scanner" }
 figment = { version = "0.10.6", features = ["toml"] }
 serde = { version = "1", features = ["derive"] }
 directories = "5.0.0"
-tokio = { version = "1.52.0", features = ["rt", "macros", "rt-multi-thread", "fs", "sync", "net", "signal", "tracing"] }
+clap = { version = "4.2.4", features = ["derive"] }
+rocksdb = "0.20.1"
+tokio = { version = "1.52.0", features = ["rt", "macros", "rt-multi-thread", "fs", "sync", "net", "signal", "tracing", "time"] }
 
 tracing = "0.1"
 tracing-subscriber = "0.3"

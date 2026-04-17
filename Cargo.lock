@@ -1324,9 +1324,12 @@ dependencies = [
 name = "daemon-rs"
 version = "0.1.0"
 dependencies = [
+ "clap 4.4.18",
  "directories",
  "figment",
  "librevault_util",
+ "rocksdb",
+ "scanner",
  "serde",
  "tokio",
  "tracing",
@@ -4418,8 +4421,6 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "bytes",
- "clap 4.4.18",
- "directories",
  "fastcdc",
  "filetime",
  "flume",
@@ -4441,7 +4442,6 @@ dependencies = [
  "thiserror",
  "tokio",
  "tracing",
- "tracing-subscriber",
  "walkdir",
 ]
 
