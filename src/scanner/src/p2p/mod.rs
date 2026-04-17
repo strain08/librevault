@@ -47,7 +47,7 @@ use libp2p::{
 use tokio::task::JoinHandle;
 use tracing::{info, warn};
 
-const PROTOCOL_FAMILY: &str = "meshlan/1.0.0";
+const PROTOCOL_FAMILY: &str = "librevault/1.0.0";
 
 #[derive(NetworkBehaviour)]
 #[behaviour(out_event = "ComposedEvent")]

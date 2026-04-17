@@ -17,7 +17,7 @@ use librevault_core::indexer::reference::ReferenceMaker;
 use librevault_core::proto::{snapshot, ReferenceHash, Snapshot};
 use slab::Slab;
 use tokio::sync::mpsc;
-use tracing::{debug, error, warn};
+use tracing::{debug, warn};
 
 use crate::chunkstorage::materialized::MaterializedFolder;
 use crate::datastream_storage::DataStreamStorage;
@@ -50,7 +50,6 @@ impl SnapshotTaskGroup {
     }
 
     fn set_result(&mut self, result: IndexingTaskResult) {
-        error!("Got result: {result:?}");
         self.total_objects += 1;
         self.total_chunks += result.chunks.len();
         self.total_datastreams += result.datastreams.len();
@@ -109,7 +108,7 @@ async fn run_bucket_indexer(
                     groups_a.push_back(group_id);
                     group_id
                 };
-                warn!("Group ID: {group_id}");
+                debug!("Group ID: {group_id}");
 
                 let id = groups[group_id].register_task(&task);
 
@@ -134,6 +133,7 @@ async fn run_bucket_indexer(
                 groups[group_key].set_result(result);
 
                 if groups[group_key].is_finalized() {
+                    groups_a.pop_front();
                     let group = groups.remove(group_key);
                     let mut objects = Vec::with_capacity(group.total_objects);
                     let mut chunks = Vec::with_capacity(group.total_chunks);
