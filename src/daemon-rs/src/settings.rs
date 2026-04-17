@@ -66,10 +66,7 @@ impl ConfigManager {
         fs::create_dir_all(config_base)?;
 
         let config_file = config_base.join("config.toml");
-        debug!(
-            "Reading config file from: {}",
-            &config_file.to_str().unwrap()
-        );
+        debug!("Reading config file from: {}", config_file.display());
 
         let config = Figment::from(Serialized::defaults(RootConfig::default()))
             .merge(Toml::file(config_file))

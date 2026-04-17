@@ -60,7 +60,7 @@ fn set_below_normal_priority() {
     // current thread. THREAD_PRIORITY_BELOW_NORMAL (-1) is a valid priority.
     unsafe {
         #[link(name = "kernel32")]
-        extern "system" {
+        unsafe extern "system" {
             fn GetCurrentThread() -> isize;
             fn SetThreadPriority(h_thread: isize, n_priority: i32) -> i32;
         }

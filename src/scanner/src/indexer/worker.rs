@@ -26,7 +26,7 @@ use librevault_core::proto::object_metadata::{Content, ObjectType};
 use librevault_core::proto::{
     ChunkMetadata, DataStream, EncryptedData, EncryptionMetadata, ObjectMetadata, ReferenceHash,
 };
-use tracing::{debug, span, warn, Level};
+use tracing::{debug, warn, Instrument, Level, span};
 
 use crate::chunkstorage::materialized::MaterializedFolder;
 use crate::datastream_storage::DataStreamStorage;
@@ -61,11 +61,14 @@ pub async fn run_indexer_task(wrapped: WrappedIndexingTask, preset: IndexerPrese
         group_id = wrapped.routing_info.group,
         task_id = wrapped.routing_info.id
     );
-    let _enter = span.enter();
 
-    if let Err(e) = do_index(wrapped, preset).await {
-        warn!("Indexer task failed: {e}");
+    async {
+        if let Err(e) = do_index(wrapped, preset).await {
+            warn!("Indexer task failed: {e}");
+        }
     }
+    .instrument(span)
+    .await
 }
 
 async fn do_index(wrapped: WrappedIndexingTask, preset: IndexerPreset) -> io::Result<()> {

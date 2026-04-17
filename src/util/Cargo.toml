@@ -2,7 +2,7 @@
 name = "librevault_util"
 version = "0.0.1"
 authors = ["Alexander Shishenko <alex@shishenko.com>"]
-edition = "2021"
+edition = "2024"
 
 [dependencies]
 rand = "0.8.4"
