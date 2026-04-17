@@ -3,6 +3,7 @@
 //! All modules are declared here so that `scanner/tests/` can reference them
 //! as `scanner::module::Type`.  Production entry point lives in `main.rs`.
 
+pub mod archive;
 pub mod bucket;
 pub mod chunkstorage;
 pub mod path_index;

@@ -30,6 +30,7 @@ use sea_orm::{ConnectOptions, Database};
 use tokio::sync::mpsc;
 use tracing::info;
 
+use crate::archive::{ArchivePolicy, Archiver};
 use crate::chunkstorage::materialized::MaterializedFolder;
 use crate::datastream_storage::DataStreamStorage;
 use crate::directory_watcher::{
@@ -65,6 +66,7 @@ impl BucketHandle {
 }
 
 struct BucketState {
+    archiver: Arc<Archiver>,
     snapstore: Arc<SnapshotStorage>,
     dss: Arc<DataStreamStorage>,
     objstore: Arc<ObjectMetadataStorage>,
@@ -112,6 +114,11 @@ pub async fn spawn_bucket(root: PathBuf, pool: Arc<IndexerPool>) -> BucketHandle
         Arc::new(db)
     };
 
+    let archiver = Arc::new(Archiver::new(
+        root.clone(),
+        ArchivePolicy::Trash { max_age_days: 0 },
+    ));
+
     let objstore = Arc::new(ObjectMetadataStorage::new(db.clone()));
     let snapstore = Arc::new(SnapshotStorage::new(db.clone()));
     let dss = Arc::new(DataStreamStorage::new(db.clone()));
@@ -133,6 +140,7 @@ pub async fn spawn_bucket(root: PathBuf, pool: Arc<IndexerPool>) -> BucketHandle
     let (cmd_tx, cmd_rx) = mpsc::channel::<BucketCmd>(64);
 
     let state = BucketState {
+        archiver,
         snapstore,
         dss,
         objstore,
