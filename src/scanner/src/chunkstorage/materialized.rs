@@ -20,8 +20,8 @@ use librevault_core::proto::object_metadata::{Content, ObjectType};
 use librevault_core::proto::{ChunkMetadata, DataStream, ReferenceHash};
 use rocksdb::DB;
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait, QueryFilter,
-    Set,
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait, PaginatorTrait,
+    QueryFilter, Set,
 };
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tracing::debug;
@@ -63,7 +63,11 @@ impl MaterializedFolder {
         &self.root
     }
 
-    async fn assume_materialized_chunk<C: ConnectionTrait>(
+    /// Record a single chunk's on-disk location in the SQLite materialized table.
+    ///
+    /// `pub(crate)` so that tests in sibling modules can register chunks
+    /// without going through the full `assume_materialized` object path.
+    pub(crate) async fn assume_materialized_chunk<C: ConnectionTrait>(
         &self,
         c: &C,
         chunk_md_refh: &ReferenceHash,
@@ -179,6 +183,19 @@ impl MaterializedFolder {
         }
 
         Ok(QueryResult { chunk, hint })
+    }
+
+    /// Return `true` if any materialized entry exists for `hash`.
+    ///
+    /// Used by [`OpenStorage`](super::open::OpenStorage) to check availability
+    /// without reading the file bytes.
+    pub async fn has_chunk(&self, hash: &ReferenceHash) -> bool {
+        materialized::Entity::find()
+            .filter(materialized::Column::ChunkMdHash.eq(hash.as_ref()))
+            .count(&*self.rdb)
+            .await
+            .unwrap_or(0)
+            > 0
     }
 
     /// List all actual paths, including dirty (not indexed).
