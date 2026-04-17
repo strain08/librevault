@@ -7,6 +7,7 @@ edition = "2021"
 
 [dependencies]
 walkdir = "2.3.2"
+filetime = "0.2"
 rocksdb = "0.20.1"
 hex = "0.4.3"
 fastcdc = "3.1.0"

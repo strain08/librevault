@@ -222,7 +222,14 @@ impl ChunkProvider for MaterializedFolder {
             .await
             .unwrap();
 
-        let chunk_md = self.dss.get_chunk_md(hash).unwrap();
+        if files.is_empty() {
+            return Err(ChunkStorageError::ChunkNotFound);
+        }
+
+        let chunk_md = self
+            .dss
+            .get_chunk_md(hash)
+            .ok_or(ChunkStorageError::ChunkNotFound)?;
 
         for file in files {
             let pointer_path = PointerPath::from(file.path);

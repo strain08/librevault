@@ -44,7 +44,7 @@ pub enum ChunkStorageError {
 ///
 /// Hints are a performance optimisation only — providers must fall back to a
 /// lookup when the hint is absent or stale.
-#[derive(Default)]
+#[derive(Default, Debug)]
 pub enum ChunkLocationHint {
     /// No hint; the provider must locate the chunk through its index.
     #[default]
@@ -58,7 +58,7 @@ pub enum ChunkLocationHint {
 }
 
 /// Result of a [`ChunkProvider::get`] call.
-#[derive(Default)]
+#[derive(Default, Debug)]
 pub struct QueryResult {
     /// Raw chunk bytes.  Whether these are plaintext or ciphertext depends on
     /// the provider — callers must know what they asked for.
