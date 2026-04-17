@@ -155,7 +155,9 @@ impl Secret {
     pub fn derive(&self, ty: char) -> Result<Self, SecretError> {
         match ty {
             'A' => Ok(Secret::Signer {
-                private_key: SecretKey::from_bytes(&self.get_private_key()?.to_bytes()).unwrap(),
+                private_key: SecretKey::from_bytes(&self.get_private_key()?
+                                                        .to_bytes())
+                                                        .map_err(|_| SecretError::DeriveError)?,
                 symmetric_key: self.get_symmetric_key()?.to_vec(),
                 public_key: *self.get_public_key()?,
             }),
@@ -195,6 +197,29 @@ impl Secret {
             .ok()
             .ok_or(SecretError::InvalidSignatureFormat)?;
         Ok(self.get_public_key()?.verify(message, &signature).is_ok())
+    }
+
+    /// Compute an HMAC-SHA3-256 authentication token for the folder handshake.
+    ///
+    /// `token = HMAC-SHA3-256(symmetric_key, local_peer_id_bytes || remote_peer_id_bytes)`
+    ///
+    /// The asymmetry (local || remote vs remote || local in the reply) prevents
+    /// reflection attacks.  Returns [`SecretError::DeriveError`] for
+    /// [`Secret::Verifier`] (no symmetric key).
+    pub fn compute_auth_token(
+        &self,
+        local_peer_id: &[u8],
+        remote_peer_id: &[u8],
+    ) -> Result<Vec<u8>, SecretError> {
+        use hmac::{Hmac, KeyInit, Mac};
+        type HmacSha3_256 = Hmac<sha3::Sha3_256>;
+
+        let key = self.get_symmetric_key()?;
+        let mut mac =
+            HmacSha3_256::new_from_slice(key).map_err(|_| SecretError::CryptoError)?;
+        mac.update(local_peer_id);
+        mac.update(remote_peer_id);
+        Ok(mac.finalize().into_bytes().to_vec())
     }
 
     /// Return the folder identifier: SHA3-256 of the Ed25519 public key (32 bytes).

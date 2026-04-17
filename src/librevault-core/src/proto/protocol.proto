@@ -11,3 +11,28 @@ message PubSubMessage {
     HaveMeta have_meta = 1;
   }
 }
+
+// Bitmask constants for the capabilities field in FolderHandshake.
+// The proto enum documents bit positions; the wire field is uint32.
+enum PeerCapability {
+  CAPABILITY_NONE = 0;
+  CAN_SIGN        = 1;   // 0x01 — Type A: can author and sign new metadata
+  CAN_DECRYPT     = 2;   // 0x02 — Type A or B: can decrypt chunks
+  CAN_STORE       = 4;   // 0x04 — can store and serve encrypted chunks
+  TIME_TRUSTED    = 8;   // 0x08 — NTP offset within threshold (§2.6)
+  MTIME_PRECISE   = 16;  // 0x10 — filesystem mtime precision adequate (§2.6)
+}
+
+// Application-level folder auth handshake, exchanged over request_response
+// immediately after the Noise XX transport handshake completes.
+//
+// Protocol: initiator sends this as a request; responder verifies the
+// auth_token and replies with its own FolderHandshake. Both sides admit
+// the peer into the folder peer-set only after mutual verification.
+//
+// auth_token = HMAC-SHA3-256(symmetric_key, sender_peer_id || receiver_peer_id)
+message FolderHandshake {
+  bytes  folder_id    = 1;  // SHA3-256(public_key) — identifies the folder
+  bytes  auth_token   = 2;  // HMAC proof of knowledge of the folder secret
+  uint32 capabilities = 3;  // bitfield of PeerCapability values
+}

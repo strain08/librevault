@@ -19,18 +19,19 @@
 //! - `state.db3` — SQLite (materialized chunk locations).
 
 use std::path::Path;
+use std::str::FromStr;
 use std::time::Duration;
 
 use clap::{Parser, Subcommand};
 use directories::ProjectDirs;
+use librevault_core::secret::Secret;
 use rocksdb::{DBCompressionType, IteratorMode, Options, PrefixRange, ReadOptions, DB};
 use tokio::time::sleep;
 use tracing::info;
 use tracing_subscriber::EnvFilter;
-
 use scanner::bucket::{BucketConfig, BucketHandle, spawn_bucket};
 use scanner::identity::IdentityKeeper;
-use scanner::p2p;
+use scanner::p2p::{self, FolderConfig};
 
 mod settings;
 use settings::ConfigManager;
@@ -106,11 +107,24 @@ async fn main() {
 
             let keeper = IdentityKeeper::new(&identity_path);
             let id_keys = keeper.get();
-            let _p2p = p2p::spawn_p2p(id_keys);
 
-            // Spawn a Bucket task for each configured folder.  Secrets are
-            // stored in the entry but not yet wired into the bucket runtime —
-            // that happens in Phase 2 when the auth handshake is implemented.
+            // Build folder configs for the P2P layer by parsing each bucket's secret.
+            let folder_configs: Vec<FolderConfig> = cfg
+                .buckets
+                .iter()
+                .filter_map(|entry| {
+                    Secret::from_str(&entry.secret)
+                        .map(|secret| FolderConfig { secret })
+                        .map_err(|e| {
+                            tracing::warn!("Invalid secret for {:?}: {e:?}", entry.path);
+                            e
+                        })
+                        .ok()
+                })
+                .collect();
+
+            let _p2p = p2p::spawn_p2p(id_keys, folder_configs);
+
             let mut buckets: Vec<BucketHandle> = Vec::new();
             for entry in &cfg.buckets {
                 info!("Spawning bucket: {:?}", entry.path);

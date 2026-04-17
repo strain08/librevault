@@ -20,6 +20,7 @@ walkdir = "2"
 path-slash = "0.2.1"
 unicode-normalization = "0.1.19"
 
+hmac = "0.13"
 ed25519-dalek-fiat = "0.1.0"
 luhn-rs = "0.0.1"
 serde = { version = "1.0", features = ["derive"] }
