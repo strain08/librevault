@@ -29,14 +29,14 @@ use rocksdb::{DBCompressionType, IteratorMode, Options, PrefixRange, ReadOptions
 use tokio::time::sleep;
 use tracing::info;
 
-use scanner::bucket::spawn_bucket;
+use scanner::bucket::{spawn_bucket, BucketConfig};
 use scanner::identity::IdentityKeeper;
 use scanner::indexer::pool::IndexerPool;
 use scanner::p2p;
 
 async fn make_snapshot() {
     let pool = Arc::new(IndexerPool::new());
-    let bucket = spawn_bucket(Path::new(".").to_path_buf(), pool).await;
+    let bucket = spawn_bucket(Path::new(".").to_path_buf(), pool, BucketConfig::default()).await;
     bucket.reindex_all().await;
     sleep(Duration::from_secs(60 * 10)).await;
 }

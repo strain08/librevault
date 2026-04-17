@@ -47,6 +47,17 @@ use crate::snapshot_storage::SnapshotStorage;
 const DEBOUNCE_MS: u64 = 500;
 const TICK_MS: u64 = 100;
 
+/// Per-folder configuration supplied when a bucket is registered.
+///
+/// All fields have `Default` implementations so callers only need to set what
+/// differs from the standard behaviour.
+#[derive(Clone, Debug, Default)]
+pub struct BucketConfig {
+    /// How previous file versions are preserved before overwriting.
+    /// Defaults to [`ArchivePolicy::Trash`] with no expiry.
+    pub archive_policy: ArchivePolicy,
+}
+
 /// Commands that can be sent to a bucket task.
 pub enum BucketCmd {
     /// Walk every file in the bucket root and submit an [`IndexingTask`] for each.
@@ -89,7 +100,11 @@ struct BucketState {
 ///
 /// Returns a [`BucketHandle`] for sending commands.  The task runs until the
 /// handle is dropped (channel closed).
-pub async fn spawn_bucket(root: PathBuf, pool: Arc<IndexerPool>) -> BucketHandle {
+pub async fn spawn_bucket(
+    root: PathBuf,
+    pool: Arc<IndexerPool>,
+    config: BucketConfig,
+) -> BucketHandle {
     let meta_dir = root.join(".librevault");
     fs::create_dir_all(&meta_dir).unwrap();
 
@@ -114,10 +129,7 @@ pub async fn spawn_bucket(root: PathBuf, pool: Arc<IndexerPool>) -> BucketHandle
         Arc::new(db)
     };
 
-    let archiver = Arc::new(Archiver::new(
-        root.clone(),
-        ArchivePolicy::Trash { max_age_days: 0 },
-    ));
+    let archiver = Arc::new(Archiver::new(root.clone(), config.archive_policy));
 
     let objstore = Arc::new(ObjectMetadataStorage::new(db.clone()));
     let snapstore = Arc::new(SnapshotStorage::new(db.clone()));

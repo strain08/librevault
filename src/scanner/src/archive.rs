@@ -1,13 +1,22 @@
 //! Versioned archival for user files — enforces Rule 1 (never overwrite without archiving).
 //!
-//! Before any user file is overwritten or deleted by the assembler, `Archiver::archive`
-//! must be called. The policy is configured per folder:
+//! Before any user file is overwritten by the assembler, `Archiver::archive` must be
+//! called. The policy is configured per folder by the user:
 //!
-//! - [`ArchivePolicy::Trash`] — moves the file into `.librevault/trash/` with a timestamp
-//!   subdirectory, optionally expiring old versions by age.
+//! - [`ArchivePolicy::Trash`] (default) — moves the file into `.librevault/trash/` with
+//!   a timestamp subdirectory, optionally expiring old versions by age.
 //! - [`ArchivePolicy::Timestamp`] — renames the file in place as `<stem>.<ts>.<ext>`,
 //!   optionally capping the number of versions kept.
-//! - [`ArchivePolicy::NoArchive`] — deletes outright; **tests only**, disabled in production.
+//! - [`ArchivePolicy::NoArchive`] — discards the previous version without keeping a copy.
+//!   **Use only when disk space is a concern and the user accepts the data-loss risk.**
+//!
+//! # Conflict copies are separate
+//!
+//! When both the local and remote sides have modified the same file concurrently (a
+//! conflict), the assembler writes a *conflict copy* (`<stem>.conflicted.<ts>.<ext>`)
+//! alongside the winning version so the user can compare and choose.  Conflict copies
+//! are always created regardless of the archive policy — they are the UI's resolution
+//! mechanism, not a versioning mechanism.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -27,17 +36,28 @@ pub enum ArchiveError {
     OutsideRoot(PathBuf),
 }
 
-/// Per-folder archive policy.
+/// Per-folder archive policy, set by the user in folder config.
 #[derive(Clone, Debug)]
 pub enum ArchivePolicy {
-    /// Delete without preserving. Tests only — must not be used in production.
+    /// Discard the previous version without keeping a copy.
+    /// Acceptable when disk space is scarce; the user accepts that overwritten
+    /// versions cannot be recovered from the archive (conflict copies are still
+    /// created separately — see module docs).
     NoArchive,
-    /// Move to `.librevault/trash/<rel_path>/<timestamp>`.
-    /// `max_age_days = 0` keeps archived copies forever.
+    /// Move previous versions to `.librevault/trash/<rel_path>/<timestamp>`.
+    /// `max_age_days = 0` keeps copies forever; set a value to expire old versions.
     Trash { max_age_days: u32 },
-    /// Rename in place to `<stem>.<timestamp>.<ext>`.
+    /// Rename the previous version in place to `<stem>.<timestamp>.<ext>`.
+    /// Keeps the old copy visible in the same directory as the live file.
     /// `max_versions = 0` keeps all versions.
     Timestamp { max_versions: u32 },
+}
+
+impl Default for ArchivePolicy {
+    /// Default: trash archive, keep copies forever.
+    fn default() -> Self {
+        Self::Trash { max_age_days: 0 }
+    }
 }
 
 /// Archives a single user file according to the configured policy.
