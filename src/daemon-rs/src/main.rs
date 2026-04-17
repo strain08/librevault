@@ -26,6 +26,7 @@ use directories::ProjectDirs;
 use rocksdb::{DBCompressionType, IteratorMode, Options, PrefixRange, ReadOptions, DB};
 use tokio::time::sleep;
 use tracing::info;
+use tracing_subscriber::EnvFilter;
 
 use scanner::bucket::{BucketConfig, BucketHandle, spawn_bucket};
 use scanner::identity::IdentityKeeper;
@@ -78,7 +79,12 @@ enum IdentityCmd {
 #[tokio::main]
 async fn main() {
     print!("{BANNER}");
-    tracing_subscriber::fmt::init();
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| EnvFilter::new("info")),
+        )
+        .init();
 
     let project_dirs = ProjectDirs::from("com", "Librevault", "Librevault Client").unwrap();
     let config_dir = project_dirs.config_dir();

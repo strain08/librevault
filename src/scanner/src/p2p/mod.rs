@@ -45,7 +45,7 @@ use libp2p::{
     yamux, Multiaddr, PeerId, Swarm, Transport,
 };
 use tokio::task::JoinHandle;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 const PROTOCOL_FAMILY: &str = "librevault/1.0.0";
 
@@ -123,8 +123,25 @@ pub fn spawn_p2p(id_keys: Keypair) -> P2PHandle {
     let handle = tokio::spawn(async move {
         loop {
             tokio::select! {
-                event = swarm.select_next_some() => {
-                    warn!("{event:?}");
+                event = swarm.select_next_some() => match event {
+                    SwarmEvent::NewListenAddr { address, .. } => {
+                        info!("Listening on {address}");
+                    }
+                    SwarmEvent::ConnectionEstablished { peer_id, .. } => {
+                        info!("Connected to {peer_id}");
+                    }
+                    SwarmEvent::ConnectionClosed { peer_id, cause, .. } => {
+                        info!("Disconnected from {peer_id}: {cause:?}");
+                    }
+                    SwarmEvent::IncomingConnectionError { error, .. } => {
+                        warn!("Incoming connection error: {error}");
+                    }
+                    SwarmEvent::OutgoingConnectionError { peer_id, error } => {
+                        warn!("Outgoing connection error to {peer_id:?}: {error}");
+                    }
+                    other => {
+                        debug!("{other:?}");
+                    }
                 }
             }
         }
