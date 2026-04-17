@@ -16,6 +16,7 @@ use scanner::datastream_storage::DataStreamStorage;
 use librevault_core::proto::object_metadata::Content;
 use scanner::indexer::bucket::spawn_bucket_indexer;
 use scanner::indexer::pool::IndexerPool;
+use scanner::indexer::preset::IndexerPreset;
 use scanner::indexer::{IndexingEvent, IndexingTask, IndexingTaskKind, Policy};
 use scanner::object_storage::ObjectMetadataStorage;
 use sea_orm::{ConnectOptions, Database};
@@ -63,7 +64,7 @@ async fn run_indexer(
         objstore.clone(),
     ));
 
-    let pool = Arc::new(IndexerPool::new());
+    let pool = Arc::new(IndexerPool::new(IndexerPreset::Speed));
     let (event_tx, mut event_rx) = mpsc::channel::<IndexingEvent>(64);
     let indexer = spawn_bucket_indexer(pool, ms.clone(), dss.clone(), event_tx);
 

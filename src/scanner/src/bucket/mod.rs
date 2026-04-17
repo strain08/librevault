@@ -32,6 +32,7 @@ use tracing::info;
 
 use crate::archive::{ArchivePolicy, Archiver};
 use crate::chunkstorage::materialized::MaterializedFolder;
+use crate::indexer::preset::IndexerPreset;
 use crate::datastream_storage::DataStreamStorage;
 use crate::directory_watcher::{
     spawn_directory_watcher, DirectoryWatcherHandle, WatcherChange, WatcherChangeKind,
@@ -56,6 +57,9 @@ pub struct BucketConfig {
     /// How previous file versions are preserved before overwriting.
     /// Defaults to [`ArchivePolicy::Trash`] with no expiry.
     pub archive_policy: ArchivePolicy,
+    /// Indexer concurrency and I/O priority preset.
+    /// Defaults to [`IndexerPreset::Responsivity`] — quiet background indexing.
+    pub indexer_preset: IndexerPreset,
 }
 
 /// Commands that can be sent to a bucket task.
@@ -102,9 +106,10 @@ struct BucketState {
 /// handle is dropped (channel closed).
 pub async fn spawn_bucket(
     root: PathBuf,
-    pool: Arc<IndexerPool>,
     config: BucketConfig,
 ) -> BucketHandle {
+    let pool = Arc::new(IndexerPool::new(config.indexer_preset));
+
     let meta_dir = root.join(".librevault");
     fs::create_dir_all(&meta_dir).unwrap();
 

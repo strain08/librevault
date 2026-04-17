@@ -30,6 +30,9 @@ directories = "5.0"
 libp2p = { version = "0.51.0", features = ["tcp", "tokio", "gossipsub", "yamux", "noise", "mdns", "kad", "identify", "request-response", "macros", "tls"], default-features = false }
 flume = "0.10.14"
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 librevault-testutil = { path = "../testutil" }
 tempfile = "3"

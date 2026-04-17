@@ -30,6 +30,7 @@ use tracing::{debug, span, warn, Level};
 
 use crate::chunkstorage::materialized::MaterializedFolder;
 use crate::datastream_storage::DataStreamStorage;
+use crate::indexer::preset::IndexerPreset;
 use crate::indexer::{IndexingTaskKind, IndexingTaskResult, WrappedIndexingTask};
 
 const MIN_SIZE: u32 = 128 * 1024;
@@ -53,7 +54,7 @@ enum RawFileContent {
 /// Entry point called by `IndexerPool::run`.
 ///
 /// Wraps [`do_index`] with a tracing span and logs warnings on failure.
-pub async fn run_indexer_task(wrapped: WrappedIndexingTask) {
+pub async fn run_indexer_task(wrapped: WrappedIndexingTask, preset: IndexerPreset) {
     let span = span!(
         Level::INFO,
         "IndexerWorker",
@@ -62,13 +63,13 @@ pub async fn run_indexer_task(wrapped: WrappedIndexingTask) {
     );
     let _enter = span.enter();
 
-    if let Err(e) = do_index(wrapped).await {
+    if let Err(e) = do_index(wrapped, preset).await {
         warn!("Indexer task failed: {e}");
     }
 }
 
-async fn do_index(wrapped: WrappedIndexingTask) -> io::Result<()> {
-    let WrappedIndexingTask { routing_info, task, ms, dss } = wrapped;
+async fn do_index(wrapped: WrappedIndexingTask, preset: IndexerPreset) -> io::Result<()> {
+    let WrappedIndexingTask { routing_info, task, ms, dss, read_buffer_bytes } = wrapped;
     let result_tx = routing_info.result_tx.clone();
 
     // Deletion records don't touch the filesystem — build the ObjectMetadata
@@ -100,6 +101,10 @@ async fn do_index(wrapped: WrappedIndexingTask) -> io::Result<()> {
         // Phase 1: read file in a blocking thread; dispatch on size (P10).
         let raw_content =
             tokio::task::spawn_blocking(move || -> io::Result<RawFileContent> {
+                // P3 — apply below-normal I/O priority for the Responsivity preset so the
+                // indexer doesn't starve interactive workloads on the same machine.
+                preset.apply_thread_priority();
+
                 let file = File::open(&path)?;
                 let size = file.metadata()?.len();
 
@@ -109,11 +114,14 @@ async fn do_index(wrapped: WrappedIndexingTask) -> io::Result<()> {
 
                 if size < INLINE_THRESHOLD {
                     let mut buf = Vec::with_capacity(size as usize);
+                    // Small files don't benefit from a large buffer; 8 KiB default is fine.
                     BufReader::new(file).read_to_end(&mut buf)?;
                     return Ok(RawFileContent::Inline(buf));
                 }
 
-                let reader = BufReader::new(file);
+                // P9 — buffer size from the active preset (256–1024 KiB) reduces
+                // read() syscalls per chunk from ~64 (default 8 KiB) to 1–2.
+                let reader = BufReader::with_capacity(read_buffer_bytes, file);
                 let chunker = StreamCDC::new(reader, MIN_SIZE, AVG_SIZE, MAX_SIZE);
                 let chunk_data = chunker
                     .map(|c| {

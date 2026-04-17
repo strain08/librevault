@@ -121,6 +121,7 @@ async fn run_bucket_indexer(
                     task,
                     ms: ms.clone(),
                     dss: dss.clone(),
+                    read_buffer_bytes: pool.read_buffer_bytes(),
                 };
 
                 let pool = pool.clone();

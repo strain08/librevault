@@ -4365,6 +4365,7 @@ dependencies = [
  "fastcdc",
  "flume",
  "hex",
+ "libc",
  "libp2p",
  "libp2p-identity",
  "librevault-core",

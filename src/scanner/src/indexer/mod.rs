@@ -22,6 +22,7 @@ use crate::datastream_storage::DataStreamStorage;
 
 pub mod bucket;
 pub mod pool;
+pub mod preset;
 pub mod worker;
 
 /// How an [`IndexingTask`] relates to previous snapshots.
@@ -76,6 +77,9 @@ pub(crate) struct WrappedIndexingTask {
     pub(crate) task: IndexingTask,
     pub(crate) ms: Arc<MaterializedFolder>,
     pub(crate) dss: Arc<DataStreamStorage>,
+    /// `BufReader` capacity for the blocking file-read pass (P9).
+    /// Sourced from `IndexerPool::read_buffer_bytes()`.
+    pub(crate) read_buffer_bytes: usize,
 }
 
 #[derive(Debug)]
