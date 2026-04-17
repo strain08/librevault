@@ -45,6 +45,8 @@ use crate::path_index::PathIndex;
 use crate::rdb::RocksDBObjectCRUD;
 use crate::snapshot_storage::SnapshotStorage;
 
+pub mod ignore;
+
 const DEBOUNCE_MS: u64 = 500;
 const TICK_MS: u64 = 100;
 
@@ -87,6 +89,7 @@ struct BucketState {
     objstore: Arc<ObjectMetadataStorage>,
     ms: Arc<MaterializedFolder>,
     path_index: Arc<PathIndex>,
+    ignorer: ignore::Ignorer,
     indexer: BucketIndexerHandle,
     root: PathBuf,
     _watcher: DirectoryWatcherHandle,
@@ -147,6 +150,7 @@ pub async fn spawn_bucket(
         objstore.clone(),
     ));
     let path_index = Arc::new(PathIndex::new(rdb.clone()));
+    let ignorer = ignore::Ignorer::new(&root);
 
     let (watcher_tx, watcher_rx) = mpsc::channel::<WatcherChange>(256);
     let watcher = spawn_directory_watcher(root.clone(), watcher_tx);
@@ -163,6 +167,7 @@ pub async fn spawn_bucket(
         objstore,
         ms,
         path_index,
+        ignorer,
         indexer,
         root: root.clone(),
         _watcher: watcher,
@@ -180,9 +185,9 @@ async fn run_bucket(
     mut event_rx: mpsc::Receiver<IndexingEvent>,
     mut state: BucketState,
 ) {
-    // Debounce map: path → (time of last watcher event, what happened).
+    // Debounce map: path → (time of last watcher event, what happened, is_dir).
     // Entries are flushed to the indexer once they've been stable for DEBOUNCE_MS.
-    let mut pending: HashMap<PathBuf, (Instant, WatcherChangeKind)> = HashMap::new();
+    let mut pending: HashMap<PathBuf, (Instant, WatcherChangeKind, bool)> = HashMap::new();
 
     let mut debounce_tick =
         tokio::time::interval(Duration::from_millis(TICK_MS));
@@ -197,6 +202,9 @@ async fn run_bucket(
                     BucketCmd::ReindexAll => {
                         let paths = state.ms.list_dirty_paths();
                         for path in paths {
+                            if state.ignorer.is_ignored(&path, path.is_dir()) {
+                                continue;
+                            }
                             let _ = state.indexer.cmd_tx.send(IndexingTask {
                                 kind: IndexingTaskKind::Index,
                                 policy: Policy::Orphan,
@@ -252,10 +260,19 @@ async fn run_bucket(
             // ── Filesystem change events (raw, pre-debounce) ───────────────
             change = state.watcher_rx.recv() => {
                 let Some(change) = change else { break };
+
+                // If .librevaultignore changed, reload the ignorer.
+                if let Ok(rel) = change.path.strip_prefix(&state.root) {
+                    if rel == PathBuf::from(".librevaultignore") {
+                        info!("Reloading .librevaultignore for {:?}", state.root);
+                        state.ignorer = ignore::Ignorer::new(&state.root);
+                    }
+                }
+
                 // Insert or refresh the debounce entry.  If a delete arrives
                 // after a modify (or vice-versa) the last event wins — the
                 // flush will act on the most recent intent.
-                pending.insert(change.path, (Instant::now(), change.kind));
+                pending.insert(change.path, (Instant::now(), change.kind, change.is_dir));
             }
 
             // ── Debounce timer ─────────────────────────────────────────────
@@ -264,15 +281,15 @@ async fn run_bucket(
                 let now = Instant::now();
 
                 // Collect all entries that have been quiet for >= DEBOUNCE_MS.
-                let ready: Vec<(PathBuf, WatcherChangeKind)> = pending
+                let ready: Vec<(PathBuf, WatcherChangeKind, bool)> = pending
                     .iter()
-                    .filter(|(_, (t, _))| now.duration_since(*t) >= debounce)
-                    .map(|(p, (_, k))| (p.clone(), *k))
+                    .filter(|(_, (t, _, _))| now.duration_since(*t) >= debounce)
+                    .map(|(p, (_, k, d))| (p.clone(), *k, *d))
                     .collect();
 
-                for (path, kind) in ready {
+                for (path, kind, is_dir) in ready {
                     pending.remove(&path);
-                    process_ready_change(&path, kind, &mut state).await;
+                    process_ready_change(&path, kind, is_dir, &mut state).await;
                 }
             }
         }
@@ -280,7 +297,11 @@ async fn run_bucket(
 }
 
 /// Act on a debounced filesystem change: mtime-check, then submit to the indexer.
-async fn process_ready_change(path: &PathBuf, kind: WatcherChangeKind, state: &mut BucketState) {
+async fn process_ready_change(path: &PathBuf, kind: WatcherChangeKind, is_dir: bool, state: &mut BucketState) {
+    if state.ignorer.is_ignored(path, is_dir) {
+        return;
+    }
+
     let policy = match &state.last_snapshot_ref {
         Some(r) => Policy::SnapshotParent(r.clone()),
         None => Policy::Orphan,

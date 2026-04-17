@@ -20,6 +20,11 @@ pub struct WatcherChange {
     /// Absolute path of the affected file.
     pub path: PathBuf,
     pub kind: WatcherChangeKind,
+    /// Whether the affected path is (or was) a directory.
+    ///
+    /// Captured at event time so that `Deleted` events carry the correct value
+    /// even after the path no longer exists on disk.
+    pub is_dir: bool,
 }
 
 /// Handle that keeps the underlying [`RecommendedWatcher`] alive.
@@ -54,55 +59,91 @@ pub fn spawn_directory_watcher(
             }
         };
 
-        let changes: Vec<(PathBuf, WatcherChangeKind)> = match &ev.kind {
+        // is_dir known from event kind for removals; otherwise probe the path
+        // (which still exists for create/modify events).
+        let changes: Vec<WatcherChange> = match &ev.kind {
             EventKind::Create(_) => ev
                 .paths
                 .iter()
-                .map(|p| (p.clone(), WatcherChangeKind::Modified))
+                .map(|p| WatcherChange {
+                    is_dir: p.is_dir(),
+                    path: p.clone(),
+                    kind: WatcherChangeKind::Modified,
+                })
                 .collect(),
 
             EventKind::Modify(ModifyKind::Data(_)) => ev
                 .paths
                 .iter()
-                .map(|p| (p.clone(), WatcherChangeKind::Modified))
+                .map(|p| WatcherChange {
+                    is_dir: p.is_dir(),
+                    path: p.clone(),
+                    kind: WatcherChangeKind::Modified,
+                })
                 .collect(),
 
             EventKind::Modify(ModifyKind::Name(mode)) => match mode {
-                RenameMode::Both if ev.paths.len() == 2 => vec![
-                    (ev.paths[0].clone(), WatcherChangeKind::Deleted),
-                    (ev.paths[1].clone(), WatcherChangeKind::Modified),
-                ],
+                RenameMode::Both if ev.paths.len() == 2 => {
+                    // paths[1] is the destination (still exists); both paths
+                    // are the same kind of entry (file→file or dir→dir).
+                    let is_dir = ev.paths[1].is_dir();
+                    vec![
+                        WatcherChange { path: ev.paths[0].clone(), kind: WatcherChangeKind::Deleted, is_dir },
+                        WatcherChange { path: ev.paths[1].clone(), kind: WatcherChangeKind::Modified, is_dir },
+                    ]
+                }
                 RenameMode::From => ev
                     .paths
                     .iter()
-                    .map(|p| (p.clone(), WatcherChangeKind::Deleted))
+                    // Path has already moved away; is_dir() is unreliable here.
+                    // Default false — directory-specific patterns are an edge case
+                    // and deleted dirs are skipped by the bucket if not indexed.
+                    .map(|p| WatcherChange {
+                        is_dir: false,
+                        path: p.clone(),
+                        kind: WatcherChangeKind::Deleted,
+                    })
                     .collect(),
                 // To, Other, or Both with unexpected path count → treat as modified
                 _ => ev
                     .paths
                     .iter()
-                    .map(|p| (p.clone(), WatcherChangeKind::Modified))
+                    .map(|p| WatcherChange {
+                        is_dir: p.is_dir(),
+                        path: p.clone(),
+                        kind: WatcherChangeKind::Modified,
+                    })
                     .collect(),
             },
 
-            EventKind::Remove(RemoveKind::File) | EventKind::Remove(RemoveKind::Any) => ev
+            EventKind::Remove(RemoveKind::File) => ev
                 .paths
                 .iter()
-                .map(|p| (p.clone(), WatcherChangeKind::Deleted))
+                .map(|p| WatcherChange { is_dir: false, path: p.clone(), kind: WatcherChangeKind::Deleted })
+                .collect(),
+
+            EventKind::Remove(RemoveKind::Folder) => ev
+                .paths
+                .iter()
+                .map(|p| WatcherChange { is_dir: true, path: p.clone(), kind: WatcherChangeKind::Deleted })
+                .collect(),
+
+            EventKind::Remove(RemoveKind::Any) => ev
+                .paths
+                .iter()
+                // Path is gone; is_dir() will likely return false — best effort.
+                .map(|p| WatcherChange { is_dir: p.is_dir(), path: p.clone(), kind: WatcherChangeKind::Deleted })
                 .collect(),
 
             _ => return,
         };
 
-        for (path, kind) in changes {
-            if path.starts_with(&meta_dir) {
+        for change in changes {
+            if change.path.starts_with(&meta_dir) {
                 continue;
             }
-            debug!("Watcher: {kind:?} {path:?}");
-            if change_tx
-                .try_send(WatcherChange { path, kind })
-                .is_err()
-            {
+            debug!("Watcher: {:?} {:?}", change.kind, change.path);
+            if change_tx.try_send(change).is_err() {
                 warn!("Watcher change channel full — event dropped");
                 break;
             }
