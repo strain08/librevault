@@ -17,4 +17,5 @@ pub use librevault_core::chunk::{
 };
 
 pub mod materialized;
+pub mod memory;
 pub mod open;
