@@ -25,9 +25,9 @@ tokio = { version = "1.52.0", features = ["fs"] }
 slab = "0.4.8"
 notify = "5.1.0"
 bytes = "1.4.0"
-libp2p-identity = { version = "0.1.1", features = ["peerid", "ed25519"] }
-libp2p = { version = "0.51.0", features = ["tcp", "tokio", "gossipsub", "yamux", "noise", "mdns", "kad", "identify", "request-response", "macros", "tls"], default-features = false }
-flume = "0.10.14"
+futures = "0.3"
+libp2p-identity = { version = "0.2.12", features = ["peerid", "ed25519"] }
+libp2p = { version = "0.56.0", features = ["tcp", "tokio", "gossipsub", "yamux", "noise", "mdns", "kad", "identify", "request-response", "macros"], default-features = false }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

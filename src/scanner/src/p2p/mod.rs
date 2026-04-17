@@ -19,30 +19,20 @@
 //! authentication (HMAC token from the folder [`Secret`](librevault_core::secret::Secret))
 //! and the chunk transfer protocol are not yet wired up.
 
-mod composed_event;
-
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::time::Duration;
 
-use composed_event::ComposedEvent;
-use libp2p::futures::StreamExt;
-use libp2p::kad::KademliaConfig;
-use libp2p::multiaddr::multiaddr;
-use libp2p::swarm::{NetworkBehaviour, SwarmEvent};
+use futures::StreamExt;
 use libp2p::{
-    core::upgrade,
-    gossipsub::{
-        Behaviour as Gossipsub, ConfigBuilder as GossipsubConfigBuilder, MessageAuthenticity,
-        ValidationMode,
-    },
-    identify::{Behaviour as Identify, Config as IdentifyConfig},
+    gossipsub,
+    identify,
     identity::Keypair,
-    kad::{store::MemoryStore, Kademlia},
-    mdns::{tokio::Behaviour as TokioMdns, Config as MdnsConfig},
+    kad::{self, store::MemoryStore},
+    mdns,
+    multiaddr::multiaddr,
     noise,
-    swarm::SwarmBuilder,
-    tcp::{tokio::Transport as TokioTcpTransport, Config as TcpConfig},
-    yamux, Multiaddr, PeerId, Swarm, Transport,
+    swarm::{NetworkBehaviour, SwarmEvent},
+    tcp, yamux, PeerId, SwarmBuilder,
 };
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
@@ -50,39 +40,39 @@ use tracing::{debug, info, warn};
 const PROTOCOL_FAMILY: &str = "librevault/1.0.0";
 
 #[derive(NetworkBehaviour)]
-#[behaviour(out_event = "ComposedEvent")]
-/// Composed libp2p [`NetworkBehaviour`] for a Librevault node.
-pub(crate) struct NodeBehaviour {
-    pub(crate) mdns: TokioMdns,
-    pub(crate) gossipsub: Gossipsub,
-    pub(crate) identify: Identify,
-    pub(crate) kad: Kademlia<MemoryStore>,
+struct NodeBehaviour {
+    mdns: mdns::tokio::Behaviour,
+    gossipsub: gossipsub::Behaviour,
+    identify: identify::Behaviour,
+    kad: kad::Behaviour<MemoryStore>,
 }
 
 impl NodeBehaviour {
-    fn new(id_keys: Keypair) -> Self {
-        let public_key = id_keys.public();
+    fn new(key: &Keypair) -> Self {
+        let public_key = key.public();
         let peer_id = PeerId::from(public_key.clone());
 
         let gossipsub = {
-            let config = GossipsubConfigBuilder::default()
+            let config = gossipsub::ConfigBuilder::default()
                 .heartbeat_interval(Duration::from_secs(60))
-                .validation_mode(ValidationMode::Strict)
+                .validation_mode(gossipsub::ValidationMode::Strict)
                 .build()
                 .expect("invalid gossipsub config");
-            Gossipsub::new(MessageAuthenticity::Signed(id_keys.clone()), config)
-                .expect("incorrect gossipsub configuration")
+            gossipsub::Behaviour::new(gossipsub::MessageAuthenticity::Signed(key.clone()), config)
+                .expect("gossipsub initialization failed")
         };
 
-        let mdns =
-            TokioMdns::new(MdnsConfig::default(), peer_id).expect("mdns initialization failed");
+        let mdns = mdns::tokio::Behaviour::new(mdns::Config::default(), peer_id)
+            .expect("mDNS initialization failed");
 
-        let identify = Identify::new(IdentifyConfig::new(PROTOCOL_FAMILY.into(), public_key));
+        let identify = identify::Behaviour::new(
+            identify::Config::new(PROTOCOL_FAMILY.into(), public_key),
+        );
 
         let kad = {
-            let mut config = KademliaConfig::default();
+            let mut config = kad::Config::default();
             config.set_provider_publication_interval(Some(Duration::from_secs(10)));
-            Kademlia::with_config(peer_id, MemoryStore::new(peer_id), config)
+            kad::Behaviour::with_config(peer_id, MemoryStore::new(peer_id), config)
         };
 
         Self { mdns, gossipsub, identify, kad }
@@ -100,18 +90,17 @@ pub fn spawn_p2p(id_keys: Keypair) -> P2PHandle {
     let peer_id = PeerId::from(id_keys.public());
     info!("Local peer id: {:?}", peer_id);
 
-    let noise_keys = noise::Keypair::<noise::X25519Spec>::new()
-        .into_authentic(&id_keys)
-        .expect("Signing libp2p-noise static DH keypair failed.");
-
-    let transport = TokioTcpTransport::new(TcpConfig::default().nodelay(true))
-        .upgrade(upgrade::Version::V1)
-        .authenticate(noise::NoiseConfig::xx(noise_keys).into_authenticated())
-        .multiplex(yamux::YamuxConfig::default())
-        .boxed();
-
-    let mut swarm =
-        SwarmBuilder::with_tokio_executor(transport, NodeBehaviour::new(id_keys), peer_id).build();
+    let mut swarm = SwarmBuilder::with_existing_identity(id_keys)
+        .with_tokio()
+        .with_tcp(
+            tcp::Config::default().nodelay(true),
+            noise::Config::new,
+            yamux::Config::default,
+        )
+        .expect("TCP transport setup failed")
+        .with_behaviour(|key| NodeBehaviour::new(key))
+        .expect("NodeBehaviour setup failed")
+        .build();
 
     for addr in [
         multiaddr!(Ip4(Ipv4Addr::UNSPECIFIED), Tcp(0u16)),
@@ -136,8 +125,11 @@ pub fn spawn_p2p(id_keys: Keypair) -> P2PHandle {
                     SwarmEvent::IncomingConnectionError { error, .. } => {
                         warn!("Incoming connection error: {error}");
                     }
-                    SwarmEvent::OutgoingConnectionError { peer_id, error } => {
+                    SwarmEvent::OutgoingConnectionError { peer_id, error, .. } => {
                         warn!("Outgoing connection error to {peer_id:?}: {error}");
+                    }
+                    SwarmEvent::Behaviour(event) => {
+                        debug!("{event:?}");
                     }
                     other => {
                         debug!("{other:?}");
