@@ -15,5 +15,6 @@ pub mod indexer;
 pub mod object_storage;
 pub mod p2p;
 pub mod rdb;
+pub mod signed_meta_storage;
 pub mod snapshot_storage;
 pub mod sqlentity;

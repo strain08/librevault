@@ -4477,6 +4477,7 @@ dependencies = [
  "rocksdb",
  "sea-orm",
  "serde",
+ "sha3",
  "slab",
  "tempfile",
  "thiserror 1.0.65",

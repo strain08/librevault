@@ -13,7 +13,7 @@ use tokio::time::{sleep, timeout};
 
 fn make_node(secret: &Secret) -> P2PHandle {
     let keypair = Keypair::generate_ed25519();
-    spawn_p2p(keypair, vec![FolderConfig { secret: secret.clone() }])
+    spawn_p2p(keypair, vec![FolderConfig { secret: secret.clone(), meta_store: None }])
 }
 
 #[tokio::test(flavor = "multi_thread")]

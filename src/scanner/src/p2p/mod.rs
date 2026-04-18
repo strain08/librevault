@@ -23,9 +23,18 @@
 //!
 //! Both sides must verify the token before admitting the peer into the folder's
 //! authenticated peer-set.  Only authenticated peers receive metadata or chunks.
+//!
+//! # Meta sync (Phase 2.5)
+//!
+//! When a peer announces a `HaveMeta` gossipsub message:
+//! 1. Check `SignedMetaStorage` — if the revision is unknown, send `MetaRequest`.
+//! 2. On `MetaRequest`: look up the `SignedMeta` and reply with `MetaReply`.
+//! 3. On `MetaReply`: verify the Ed25519 signature against the folder secret (Rule 3);
+//!    if valid, store the `SignedMeta`.
 
 use std::collections::{HashMap, HashSet};
 use std::net::{Ipv4Addr, Ipv6Addr};
+use std::sync::Arc;
 use std::time::Duration;
 
 use futures::StreamExt;
@@ -44,8 +53,9 @@ use libp2p::{
 };
 use prost::Message as ProstMessage;
 use librevault_core::proto::{
-    FolderHandshake, HaveChunk, HaveMeta, PathRevision, PubSubMessage, SyncRequest, SyncResponse,
-    pub_sub_message,
+    FolderHandshake, HaveChunk, HaveMeta, MetaReply, MetaRequest, ObjectMetadata, PathRevision,
+    PubSubMessage, SyncRequest, SyncResponse,
+    pub_sub_message, sync_request, sync_response,
 };
 use librevault_core::secret::Secret;
 use tokio::sync::{mpsc, oneshot};
@@ -56,6 +66,8 @@ pub mod handshake;
 use handshake::{HandshakeCodec, HANDSHAKE_PROTOCOL, capabilities_for};
 pub mod sync_codec;
 use sync_codec::{SyncCodec, SYNC_PROTOCOL};
+
+use crate::signed_meta_storage::{SignedMetaStorage, path_id_of, revision_of};
 
 const PROTOCOL_FAMILY: &str = "librevault/1.0.0";
 
@@ -75,6 +87,15 @@ fn have_chunk_topic(folder_id: &[u8]) -> gossipsub::IdentTopic {
 pub struct FolderConfig {
     /// The folder secret (any tier that holds the symmetric key — A or B).
     pub secret: Secret,
+    /// Optional persistent store for `SignedMeta` records.
+    ///
+    /// When `Some`, the p2p layer will:
+    /// - Request unknown revisions on `HaveMeta` (MetaUploader, §2.5)
+    /// - Serve known revisions on `MetaRequest` (MetaDownloader, §2.5)
+    /// - Store and verify incoming `MetaReply` records (§2.5)
+    ///
+    /// When `None`, all meta sync operations are skipped.
+    pub meta_store: Option<Arc<SignedMetaStorage>>,
 }
 
 // ── Commands ──────────────────────────────────────────────────────────────────
@@ -213,6 +234,8 @@ struct FolderState {
     have_meta_topic: gossipsub::TopicHash,
     /// TopicHash for the `have_chunk/{folder_id_hex}` gossipsub topic.
     have_chunk_topic: gossipsub::TopicHash,
+    /// Persistent store for received and locally indexed `SignedMeta` records.
+    meta_store: Option<Arc<SignedMetaStorage>>,
 }
 
 struct SwarmState {
@@ -265,6 +288,7 @@ pub fn spawn_p2p(id_keys: Keypair, folders: Vec<FolderConfig>) -> P2PHandle {
                 authenticated_peers: HashSet::new(),
                 have_meta_topic: hmt.hash(),
                 have_chunk_topic: hct.hash(),
+                meta_store: fc.meta_store,
             };
             (folder_id, state)
         })
@@ -385,11 +409,11 @@ fn handle_swarm_event(
         }
 
         SwarmEvent::Behaviour(NodeBehaviourEvent::Sync(ev)) => {
-            handle_sync_event(state, ev);
+            handle_sync_event(swarm, state, ev);
         }
 
         SwarmEvent::Behaviour(NodeBehaviourEvent::Gossipsub(ev)) => {
-            handle_gossipsub_event(state, ev);
+            handle_gossipsub_event(swarm, state, ev);
         }
 
         SwarmEvent::Behaviour(other) => {
@@ -562,12 +586,16 @@ fn on_handshake_response(state: &mut SwarmState, peer: PeerId, response: FolderH
     );
 }
 
-// ── Gossipsub event handler (§2.4) ───────────────────────────────────────────
+// ── Gossipsub event handler (§2.4 / §2.5) ────────────────────────────────────
 
-fn handle_gossipsub_event(state: &mut SwarmState, event: gossipsub::Event) {
+fn handle_gossipsub_event(
+    swarm: &mut libp2p::Swarm<NodeBehaviour>,
+    state: &mut SwarmState,
+    event: gossipsub::Event,
+) {
     match event {
         gossipsub::Event::Message { propagation_source, message, .. } => {
-            on_gossipsub_message(state, propagation_source, message);
+            on_gossipsub_message(swarm, state, propagation_source, message);
         }
         gossipsub::Event::Subscribed { peer_id, topic } => {
             debug!("Peer {peer_id} subscribed to {topic}");
@@ -585,8 +613,9 @@ fn handle_gossipsub_event(state: &mut SwarmState, event: gossipsub::Event) {
 }
 
 fn on_gossipsub_message(
+    swarm: &mut libp2p::Swarm<NodeBehaviour>,
     state: &mut SwarmState,
-    _propagation_source: PeerId,
+    propagation_source: PeerId,
     message: gossipsub::Message,
 ) {
     let folder_id = match state.topic_index.get(&message.topic) {
@@ -630,13 +659,7 @@ fn on_gossipsub_message(
 
     match pub_sub.message {
         Some(pub_sub_message::Message::HaveMeta(hm)) => {
-            debug!(
-                "HaveMeta from {source} for folder {} — revision {:?} bitfield {} bytes",
-                hex::encode(&folder_id),
-                hm.revision,
-                hm.bitfield.len(),
-            );
-            // §2.5: MetaDownloader will request this revision if unknown.
+            on_have_meta(swarm, state, &folder_id, source, propagation_source, hm);
         }
         Some(pub_sub_message::Message::HaveChunk(hc)) => {
             debug!(
@@ -650,6 +673,60 @@ fn on_gossipsub_message(
             warn!("Empty PubSubMessage from {source}");
         }
     }
+}
+
+/// Handle a `HaveMeta` announcement: request the revision if we don't have it (§2.5).
+fn on_have_meta(
+    swarm: &mut libp2p::Swarm<NodeBehaviour>,
+    state: &SwarmState,
+    folder_id: &[u8],
+    source: PeerId,
+    propagation_source: PeerId,
+    hm: HaveMeta,
+) {
+    let rev = match hm.revision {
+        Some(r) => r,
+        None => {
+            warn!("HaveMeta from {source} missing revision — ignoring");
+            return;
+        }
+    };
+
+    debug!(
+        "HaveMeta from {source} for folder {} — revision {:?} bitfield {} bytes",
+        hex::encode(folder_id),
+        rev,
+        hm.bitfield.len(),
+    );
+
+    let folder = match state.folders.get(folder_id) {
+        Some(f) => f,
+        None => return,
+    };
+
+    let meta_store = match &folder.meta_store {
+        Some(s) => s,
+        None => return,  // no storage configured — skip meta sync
+    };
+
+    if meta_store.has(&rev.path_id, rev.revision) {
+        debug!("Already have revision {:?} — skipping MetaRequest", rev);
+        return;
+    }
+
+    // Prefer requesting from the original source; fall back to the peer that
+    // forwarded the message to us if source is not directly connected.
+    let request_target = if source == propagation_source { source } else { propagation_source };
+
+    let request = SyncRequest {
+        folder_id: folder_id.to_vec(),
+        request: Some(sync_request::Request::MetaRequest(MetaRequest {
+            revision: Some(rev.clone()),
+        })),
+    };
+
+    swarm.behaviour_mut().sync.send_request(&request_target, request);
+    debug!("Sent MetaRequest for revision {:?} to {request_target}", rev);
 }
 
 // ── Gossipsub publish helpers (§2.4) ─────────────────────────────────────────
@@ -712,27 +789,25 @@ fn publish_have_chunk(
     }
 }
 
-// ── Sync protocol event handler (§2.3 stub) ──────────────────────────────────
+// ── Sync protocol event handler (§2.5) ───────────────────────────────────────
 
 /// Handle incoming sync protocol events.
 ///
 /// Auth rule: only authenticated peers may exchange metadata or blocks.
 /// Requests from unauthenticated peers are silently dropped; the substream
 /// closes and the requester receives `OutboundFailure`.
-///
-/// Actual request handling (MetaRequest → MetaReply, BlockRequest → BlockReply)
-/// is implemented in §2.5 and §2.7/2.8 respectively.
 fn handle_sync_event(
+    swarm: &mut libp2p::Swarm<NodeBehaviour>,
     state: &mut SwarmState,
     event: request_response::Event<SyncRequest, SyncResponse>,
 ) {
     match event {
         request_response::Event::Message {
             peer,
-            message: request_response::Message::Request { request, .. },
+            message: request_response::Message::Request { request, channel, .. },
             ..
         } => {
-            let folder_id = &request.folder_id;
+            let folder_id = request.folder_id.clone();
             let authenticated = state
                 .folders
                 .get(folder_id.as_slice())
@@ -742,14 +817,28 @@ fn handle_sync_event(
             if !authenticated {
                 warn!(
                     "Sync request from unauthenticated peer {peer} for folder {} — dropping",
-                    hex::encode(folder_id)
+                    hex::encode(&folder_id)
                 );
                 // ResponseChannel is dropped here; substream closes.
                 return;
             }
 
-            // Authenticated — log and drop until §2.5/2.7 implement handlers.
-            debug!("Sync request from {peer} for folder {} — not yet handled", hex::encode(folder_id));
+            match request.request {
+                Some(sync_request::Request::MetaRequest(meta_req)) => {
+                    on_meta_request(swarm, state, peer, &folder_id, meta_req, channel);
+                }
+                Some(sync_request::Request::BlockRequest(block_req)) => {
+                    debug!(
+                        "BlockRequest from {peer} for folder {} ct_hash={} — §2.7/2.8 not yet handled",
+                        hex::encode(&folder_id),
+                        hex::encode(&block_req.ct_hash),
+                    );
+                    // ResponseChannel dropped — peer receives OutboundFailure.
+                }
+                None => {
+                    warn!("Empty SyncRequest from {peer} for folder {}", hex::encode(&folder_id));
+                }
+            }
         }
 
         request_response::Event::Message {
@@ -757,7 +846,7 @@ fn handle_sync_event(
             message: request_response::Message::Response { response, .. },
             ..
         } => {
-            let folder_id = &response.folder_id;
+            let folder_id = response.folder_id.clone();
             let authenticated = state
                 .folders
                 .get(folder_id.as_slice())
@@ -767,12 +856,26 @@ fn handle_sync_event(
             if !authenticated {
                 warn!(
                     "Sync response from unauthenticated peer {peer} for folder {} — dropping",
-                    hex::encode(folder_id)
+                    hex::encode(&folder_id)
                 );
                 return;
             }
 
-            debug!("Sync response from {peer} for folder {} — not yet handled", hex::encode(folder_id));
+            match response.response {
+                Some(sync_response::Response::MetaReply(meta_reply)) => {
+                    on_meta_reply(state, peer, &folder_id, meta_reply);
+                }
+                Some(sync_response::Response::BlockReply(block_reply)) => {
+                    debug!(
+                        "BlockReply from {peer} for folder {} ct_hash={} — §2.7 not yet handled",
+                        hex::encode(&folder_id),
+                        hex::encode(&block_reply.ct_hash),
+                    );
+                }
+                None => {
+                    warn!("Empty SyncResponse from {peer} for folder {}", hex::encode(&folder_id));
+                }
+            }
         }
 
         request_response::Event::OutboundFailure { peer, error, .. } => {
@@ -785,4 +888,127 @@ fn handle_sync_event(
 
         request_response::Event::ResponseSent { .. } => {}
     }
+}
+
+/// Respond to a `MetaRequest` with a `MetaReply` containing the stored `SignedMeta` (§2.5).
+fn on_meta_request(
+    swarm: &mut libp2p::Swarm<NodeBehaviour>,
+    state: &SwarmState,
+    peer: PeerId,
+    folder_id: &[u8],
+    meta_req: MetaRequest,
+    channel: request_response::ResponseChannel<SyncResponse>,
+) {
+    let folder = match state.folders.get(folder_id) {
+        Some(f) => f,
+        None => {
+            warn!("MetaRequest from {peer} for unknown folder {}", hex::encode(folder_id));
+            return;
+        }
+    };
+
+    let meta_store = match &folder.meta_store {
+        Some(s) => s,
+        None => {
+            warn!("MetaRequest from {peer} but no meta_store configured for folder {}", hex::encode(folder_id));
+            return;
+        }
+    };
+
+    let rev = match meta_req.revision {
+        Some(r) => r,
+        None => {
+            warn!("MetaRequest from {peer} missing revision");
+            return;
+        }
+    };
+
+    let signed_meta = match meta_store.get(&rev.path_id, rev.revision) {
+        Some(sm) => sm,
+        None => {
+            warn!(
+                "MetaRequest from {peer}: revision {:?} not in store for folder {}",
+                rev, hex::encode(folder_id)
+            );
+            return;
+        }
+    };
+
+    let response = SyncResponse {
+        folder_id: folder_id.to_vec(),
+        response: Some(sync_response::Response::MetaReply(MetaReply {
+            smeta: Some(signed_meta),
+            // §2.7 will compute the actual bitfield from chunkstorage; empty for now.
+            bitfield: vec![],
+        })),
+    };
+
+    if swarm.behaviour_mut().sync.send_response(channel, response).is_err() {
+        warn!("Failed to send MetaReply to {peer}");
+    } else {
+        debug!(
+            "Sent MetaReply to {peer} for folder {} revision {:?}",
+            hex::encode(folder_id), rev
+        );
+    }
+}
+
+/// Process an incoming `MetaReply`: verify signature and store (§2.5, Rule 3).
+fn on_meta_reply(
+    state: &SwarmState,
+    peer: PeerId,
+    folder_id: &[u8],
+    meta_reply: MetaReply,
+) {
+    let folder = match state.folders.get(folder_id) {
+        Some(f) => f,
+        None => {
+            warn!("MetaReply from {peer} for unknown folder {}", hex::encode(folder_id));
+            return;
+        }
+    };
+
+    let meta_store = match &folder.meta_store {
+        Some(s) => s,
+        None => return,
+    };
+
+    let signed_meta = match meta_reply.smeta {
+        Some(sm) => sm,
+        None => {
+            warn!("MetaReply from {peer} contained no SignedMeta");
+            return;
+        }
+    };
+
+    // Rule 3: verify Ed25519 signature before storing.
+    match folder.secret.verify(&signed_meta.meta, &signed_meta.signature) {
+        Ok(true) => {}
+        Ok(false) => {
+            warn!("MetaReply from {peer}: signature invalid — dropping");
+            return;
+        }
+        Err(e) => {
+            warn!("MetaReply from {peer}: signature format error: {e:?} — dropping");
+            return;
+        }
+    }
+
+    let object_meta = match ObjectMetadata::decode(signed_meta.meta.as_slice()) {
+        Ok(m) => m,
+        Err(e) => {
+            warn!("MetaReply from {peer}: failed to decode ObjectMetadata: {e}");
+            return;
+        }
+    };
+
+    let path_id = path_id_of(&object_meta);
+    let revision = revision_of(&object_meta);
+
+    meta_store.put(&path_id, revision, &signed_meta);
+    info!(
+        "Stored SignedMeta from {peer} for folder {} path_id={} revision={revision}",
+        hex::encode(folder_id),
+        hex::encode(&path_id),
+    );
 }
