@@ -110,6 +110,12 @@ pub enum P2PCmd {
         folder_id: Vec<u8>,
         reply: oneshot::Sender<HashSet<PeerId>>,
     },
+    /// Query whether all authenticated peers for a folder advertise both
+    /// `CAP_TIME_TRUSTED` and `CAP_MTIME_PRECISE` (needed for LWT resolution).
+    GetAllPeersLwtCapable {
+        folder_id: Vec<u8>,
+        reply: oneshot::Sender<bool>,
+    },
     /// Broadcast a HaveMeta announcement on the folder's gossipsub topic (§2.4).
     PublishHaveMeta {
         folder_id: Vec<u8>,
@@ -146,6 +152,14 @@ impl P2PHandle {
         let (tx, rx) = oneshot::channel();
         let _ = self.cmd_tx.send(P2PCmd::GetAuthPeers { folder_id, reply: tx }).await;
         rx.await.unwrap_or_default()
+    }
+
+    /// Return `true` when all authenticated peers for `folder_id` advertise
+    /// both `CAP_TIME_TRUSTED` and `CAP_MTIME_PRECISE`.
+    pub async fn all_peers_lwt_capable(&self, folder_id: Vec<u8>) -> bool {
+        let (tx, rx) = oneshot::channel();
+        let _ = self.cmd_tx.send(P2PCmd::GetAllPeersLwtCapable { folder_id, reply: tx }).await;
+        rx.await.unwrap_or(false)
     }
 
     /// Broadcast a HaveMeta announcement for `folder_id` (§2.4).
@@ -230,12 +244,31 @@ struct FolderState {
     secret: Secret,
     folder_id: Vec<u8>,
     authenticated_peers: HashSet<PeerId>,
+    /// Capability bitfield (`CAP_*`) advertised by each authenticated peer.
+    peer_caps: HashMap<PeerId, u32>,
     /// TopicHash for the `have_meta/{folder_id_hex}` gossipsub topic.
     have_meta_topic: gossipsub::TopicHash,
     /// TopicHash for the `have_chunk/{folder_id_hex}` gossipsub topic.
     have_chunk_topic: gossipsub::TopicHash,
     /// Persistent store for received and locally indexed `SignedMeta` records.
     meta_store: Option<Arc<SignedMetaStorage>>,
+}
+
+impl FolderState {
+    /// Return `true` when every authenticated peer advertises both
+    /// `CAP_TIME_TRUSTED` and `CAP_MTIME_PRECISE`, enabling last-write-wins
+    /// conflict resolution (§2.6).
+    fn all_peers_lwt_capable(&self) -> bool {
+        use handshake::{CAP_MTIME_PRECISE, CAP_TIME_TRUSTED};
+        let required = CAP_TIME_TRUSTED | CAP_MTIME_PRECISE;
+        !self.authenticated_peers.is_empty()
+            && self.authenticated_peers.iter().all(|p| {
+                self.peer_caps
+                    .get(p)
+                    .map(|&c| c & required == required)
+                    .unwrap_or(false)
+            })
+    }
 }
 
 struct SwarmState {
@@ -286,6 +319,7 @@ pub fn spawn_p2p(id_keys: Keypair, folders: Vec<FolderConfig>) -> P2PHandle {
                 folder_id: folder_id.clone(),
                 secret: fc.secret,
                 authenticated_peers: HashSet::new(),
+                peer_caps: HashMap::new(),
                 have_meta_topic: hmt.hash(),
                 have_chunk_topic: hct.hash(),
                 meta_store: fc.meta_store,
@@ -349,6 +383,13 @@ pub fn spawn_p2p(id_keys: Keypair, folders: Vec<FolderConfig>) -> P2PHandle {
                                 .unwrap_or_default();
                             let _ = reply.send(peers);
                         }
+                        Some(P2PCmd::GetAllPeersLwtCapable { folder_id, reply }) => {
+                            let capable = swarm_state.folders
+                                .get(&folder_id)
+                                .map(|f| f.all_peers_lwt_capable())
+                                .unwrap_or(false);
+                            let _ = reply.send(capable);
+                        }
                         Some(P2PCmd::PublishHaveMeta { folder_id, path_revision, bitfield }) => {
                             publish_have_meta(
                                 &mut swarm,
@@ -393,6 +434,7 @@ fn handle_swarm_event(
             info!("Disconnected from {peer_id}: {cause:?}");
             for folder in state.folders.values_mut() {
                 folder.authenticated_peers.remove(&peer_id);
+                folder.peer_caps.remove(&peer_id);
             }
         }
 
@@ -446,7 +488,9 @@ fn initiate_handshakes(
         let hs = FolderHandshake {
             folder_id: folder.folder_id.clone(),
             auth_token,
-            capabilities: capabilities_for(&folder.secret),
+            // time_trusted and mtime_precise are detected at folder registration
+            // (Phase 4.1); conservative false here avoids false LWT claims.
+            capabilities: capabilities_for(&folder.secret, false, false),
         };
         swarm.behaviour_mut().handshake.send_request(&peer_id, hs);
     }
@@ -537,7 +581,7 @@ fn on_handshake_request(
     let reply = FolderHandshake {
         folder_id: request.folder_id.clone(),
         auth_token: reply_token,
-        capabilities: capabilities_for(&folder.secret),
+        capabilities: capabilities_for(&folder.secret, false, false),
     };
 
     if swarm.behaviour_mut().handshake.send_response(channel, reply).is_err() {
@@ -545,10 +589,12 @@ fn on_handshake_request(
         return;
     }
 
+    folder.peer_caps.insert(peer, request.capabilities);
     folder.authenticated_peers.insert(peer);
     info!(
-        "Peer {peer} admitted to folder {} (responder)",
-        hex::encode(&request.folder_id)
+        "Peer {peer} admitted to folder {} (responder) caps={:#x}",
+        hex::encode(&request.folder_id),
+        request.capabilities
     );
 }
 
@@ -579,10 +625,12 @@ fn on_handshake_response(state: &mut SwarmState, peer: PeerId, response: FolderH
         return;
     }
 
+    folder.peer_caps.insert(peer, response.capabilities);
     folder.authenticated_peers.insert(peer);
     info!(
-        "Peer {peer} admitted to folder {} (initiator)",
-        hex::encode(&response.folder_id)
+        "Peer {peer} admitted to folder {} (initiator) caps={:#x}",
+        hex::encode(&response.folder_id),
+        response.capabilities
     );
 }
 

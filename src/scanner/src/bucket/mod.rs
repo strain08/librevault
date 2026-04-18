@@ -23,7 +23,7 @@ use std::time::{Duration, Instant, SystemTime};
 use librevault_core::indexer::reference::ReferenceMaker;
 use librevault_core::path::PointerPath;
 use librevault_core::proto::object_metadata::ObjectType;
-use librevault_core::proto::ReferenceHash;
+use librevault_core::proto::{ObjectMetadata, ReferenceHash};
 use migration::{Migrator, MigratorTrait};
 use rocksdb::{DBCompressionType, Options, DB};
 use sea_orm::{ConnectOptions, Database};
@@ -31,7 +31,10 @@ use tokio::sync::mpsc;
 use tracing::info;
 
 use crate::archive::{ArchivePolicy, Archiver};
+use crate::assembler::Assembler;
 use crate::chunkstorage::materialized::MaterializedFolder;
+use crate::chunkstorage::open::OpenStorage;
+use crate::conflict::{ConflictDetector, ConflictOutcome, Resolver, conflict_copy_path};
 use crate::indexer::preset::IndexerPreset;
 use crate::datastream_storage::DataStreamStorage;
 use crate::directory_watcher::{
@@ -68,6 +71,19 @@ pub struct BucketConfig {
 pub enum BucketCmd {
     /// Walk every file in the bucket root and submit an [`IndexingTask`] for each.
     ReindexAll,
+    /// Apply a remote `ObjectMetadata` to the local filesystem, performing
+    /// conflict detection and resolution first (§2.6).
+    ///
+    /// `all_peers_lwt_capable` — pass `true` when all authenticated peers
+    /// advertise both `CAP_TIME_TRUSTED` and `CAP_MTIME_PRECISE`.
+    ApplyRemoteMeta {
+        meta: ObjectMetadata,
+        all_peers_lwt_capable: bool,
+        /// Human-readable label of the remote node that sent this metadata.
+        remote_device_name: String,
+        /// First 7 hex chars of the remote peer's libp2p `PeerId`.
+        remote_short_peer_id: String,
+    },
 }
 
 /// Public handle to a running bucket task.
@@ -80,6 +96,25 @@ impl BucketHandle {
     pub async fn reindex_all(&self) {
         let _ = self.cmd_tx.send(BucketCmd::ReindexAll).await;
     }
+
+    /// Apply a remote `ObjectMetadata` after conflict detection (§2.6).
+    ///
+    /// `all_peers_lwt_capable` — true when all authenticated peers for the
+    /// folder advertise `CAP_TIME_TRUSTED + CAP_MTIME_PRECISE`.
+    pub async fn apply_remote_meta(
+        &self,
+        meta: ObjectMetadata,
+        all_peers_lwt_capable: bool,
+        remote_device_name: String,
+        remote_short_peer_id: String,
+    ) {
+        let _ = self.cmd_tx.send(BucketCmd::ApplyRemoteMeta {
+            meta,
+            all_peers_lwt_capable,
+            remote_device_name,
+            remote_short_peer_id,
+        }).await;
+    }
 }
 
 struct BucketState {
@@ -91,12 +126,12 @@ struct BucketState {
     path_index: Arc<PathIndex>,
     ignorer: ignore::Ignorer,
     indexer: BucketIndexerHandle,
+    assembler: Arc<Assembler>,
+    detector: ConflictDetector,
     root: PathBuf,
     _watcher: DirectoryWatcherHandle,
     watcher_rx: mpsc::Receiver<WatcherChange>,
     /// Reference hash of the most recently produced snapshot.
-    /// Used to set `Policy::SnapshotParent` on watcher-triggered tasks so that
-    /// the lineage chain is maintained in the snapshot store.
     last_snapshot_ref: Option<ReferenceHash>,
 }
 
@@ -152,6 +187,16 @@ pub async fn spawn_bucket(
     let path_index = Arc::new(PathIndex::new(rdb.clone()));
     let ignorer = ignore::Ignorer::new(&root);
 
+    let open_storage = Arc::new(OpenStorage::new(ms.clone(), dss.clone()));
+    let assembler = Arc::new(Assembler::new(
+        root.clone(),
+        archiver.clone(),
+        open_storage,
+        dss.clone(),
+        ms.clone(),
+    ));
+    let detector = ConflictDetector::new(snapstore.clone(), objstore.clone());
+
     let (watcher_tx, watcher_rx) = mpsc::channel::<WatcherChange>(256);
     let watcher = spawn_directory_watcher(root.clone(), watcher_tx);
 
@@ -169,6 +214,8 @@ pub async fn spawn_bucket(
         path_index,
         ignorer,
         indexer,
+        assembler,
+        detector,
         root: root.clone(),
         _watcher: watcher,
         watcher_rx,
@@ -212,6 +259,20 @@ async fn run_bucket(
                                 path,
                             }).await;
                         }
+                    }
+                    BucketCmd::ApplyRemoteMeta {
+                        meta,
+                        all_peers_lwt_capable,
+                        remote_device_name,
+                        remote_short_peer_id,
+                    } => {
+                        apply_remote_meta(
+                            &state,
+                            meta,
+                            all_peers_lwt_capable,
+                            &remote_device_name,
+                            &remote_short_peer_id,
+                        ).await;
                     }
                 }
             }
@@ -366,5 +427,118 @@ async fn mtime_unchanged(path: &PathBuf, root: &PathBuf, path_index: &PathIndex)
     match path_index.get_mtime(&pp.into_vec()).await {
         Some(stored) => stored == current_mtime,
         None => false,
+    }
+}
+
+/// Apply a remote `ObjectMetadata` to disk after conflict detection (§2.6).
+///
+/// Identical / LocalAhead → skip.  NewPath / NoConflict → assemble directly.
+/// Conflict → resolve (LWT or hash-order), write winner, write conflict copy
+/// of the local version when remote wins (Phase 2.7 needed for the reverse).
+async fn apply_remote_meta(
+    state: &BucketState,
+    remote_meta: ObjectMetadata,
+    all_peers_lwt_capable: bool,
+    remote_device_name: &str,
+    remote_short_peer_id: &str,
+) {
+    let outcome = state.detector.detect(state.last_snapshot_ref.as_ref(), &remote_meta);
+
+    match outcome {
+        ConflictOutcome::Identical => {
+            // Content unchanged — nothing to do.
+        }
+        ConflictOutcome::LocalAhead => {
+            // Our local version is newer than the remote — skip.
+            tracing::debug!(
+                "apply_remote_meta: local ahead for path {:?} — skipping",
+                hex::encode(&remote_meta.path),
+            );
+        }
+        ConflictOutcome::NewPath | ConflictOutcome::NoConflict => {
+            // Safe to apply the remote version directly.
+            if let Err(e) = state.assembler.assemble(&remote_meta).await {
+                tracing::warn!("apply_remote_meta: assemble failed: {e}");
+            }
+        }
+        ConflictOutcome::Conflict { local_meta, remote_meta: remote } => {
+            use librevault_core::indexer::reference::ReferenceMaker;
+            let remote_ref = remote.reference().1;
+            let resolution = Resolver::new(all_peers_lwt_capable).resolve(local_meta, remote);
+            let winner_ref = resolution.winner.reference().1;
+            let remote_won = winner_ref == remote_ref;
+
+            tracing::info!(
+                "Conflict resolved ({:?}) for path {}: winner_mtime={} loser_mtime={}",
+                resolution.strategy,
+                hex::encode(&resolution.winner.path),
+                resolution.winner.filetimes.as_ref().map(|ft| ft.mtime).unwrap_or(0),
+                resolution.loser.filetimes.as_ref().map(|ft| ft.mtime).unwrap_or(0),
+            );
+
+            let rel = PointerPath::from(resolution.winner.path.clone());
+            let abs_path = match rel.as_path(Some(&state.root)) {
+                Ok(p) => p,
+                Err(_) => {
+                    tracing::warn!("apply_remote_meta: invalid path bytes in winner");
+                    return;
+                }
+            };
+
+            if remote_won {
+                // Local version is the loser — copy it to a conflict-copy path
+                // BEFORE the assembler archives and overwrites it.
+                let local_device = local_hostname();
+                let copy_path = conflict_copy_path(
+                    &abs_path,
+                    &resolution.loser,
+                    &local_device,
+                    "0000000", // Phase 2.x: replaced with actual local short peer_id
+                );
+                if let Err(e) = state.assembler.write_conflict_copy(&abs_path, &copy_path).await {
+                    tracing::warn!("apply_remote_meta: write conflict copy failed: {e}");
+                }
+                if let Err(e) = state.assembler.assemble(&resolution.winner).await {
+                    tracing::warn!("apply_remote_meta: assemble remote winner failed: {e}");
+                }
+            } else {
+                // Remote version is the loser — its conflict copy requires chunk
+                // download (Phase 2.7).  Assemble the local winner.
+                tracing::info!(
+                    "apply_remote_meta: local wins; remote conflict copy deferred to Phase 2.7 \
+                     (path {})",
+                    hex::encode(&resolution.loser.path),
+                );
+                let _ = (remote_device_name, remote_short_peer_id);
+                if let Err(e) = state.assembler.assemble(&resolution.winner).await {
+                    tracing::warn!("apply_remote_meta: assemble local winner failed: {e}");
+                }
+            }
+        }
+    }
+}
+
+/// Return a human-readable local device name for conflict-copy filenames.
+/// Uses the OS hostname; falls back to `"local"` when unavailable.
+fn local_hostname() -> String {
+    #[cfg(target_os = "windows")]
+    {
+        std::env::var("COMPUTERNAME").unwrap_or_else(|_| "local".to_string())
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        std::env::var("HOSTNAME").unwrap_or_else(|_| {
+            let mut buf = [0u8; 256];
+            // SAFETY: gethostname writes at most buf.len() bytes into a valid pointer.
+            let ret = unsafe {
+                libc::gethostname(buf.as_mut_ptr() as *mut libc::c_char, buf.len())
+            };
+            if ret == 0 {
+                let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+                String::from_utf8_lossy(&buf[..end]).to_string()
+            } else {
+                "local".to_string()
+            }
+        })
     }
 }

@@ -6,6 +6,7 @@
 pub mod archive;
 pub mod assembler;
 pub mod bucket;
+pub mod conflict;
 pub mod chunkstorage;
 pub mod path_index;
 pub mod datastream_storage;

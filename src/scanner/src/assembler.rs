@@ -285,6 +285,42 @@ impl Assembler {
         Ok(())
     }
 
+    // ── Conflict copy ─────────────────────────────────────────────────────────
+
+    /// Copy the current on-disk file at `abs_path` to `conflict_copy_dest`.
+    ///
+    /// Called when the local version is the *loser* in conflict resolution: the
+    /// winner's content will be written to `abs_path` by the normal assemble
+    /// path, and we preserve the local version at the conflict-copy location so
+    /// the user can inspect or restore it.
+    ///
+    /// The conflict copy is written atomically (tmp → rename) in the same
+    /// directory.  Returns `Ok(())` if the source file does not exist.
+    pub async fn write_conflict_copy(
+        &self,
+        abs_path: &Path,
+        conflict_copy_dest: &Path,
+    ) -> Result<(), AssemblerError> {
+        if !abs_path.exists() {
+            return Ok(());
+        }
+        if let Some(parent) = conflict_copy_dest.parent() {
+            tokio::fs::create_dir_all(parent)
+                .await
+                .map_err(|e| io_err(parent, e))?;
+        }
+        let tmp = tmp_path(conflict_copy_dest);
+        if let Err(e) = tokio::fs::copy(abs_path, &tmp).await {
+            return Err(io_err(&tmp, e));
+        }
+        if let Err(e) = tokio::fs::rename(&tmp, conflict_copy_dest).await {
+            let _ = tokio::fs::remove_file(&tmp).await;
+            return Err(io_err(conflict_copy_dest, e));
+        }
+        debug!("Wrote conflict copy: {conflict_copy_dest:?}");
+        Ok(())
+    }
+
     // ── Directory assembly ────────────────────────────────────────────────────
 
     async fn assemble_directory(&self, object: &ObjectMetadata) -> Result<(), AssemblerError> {
