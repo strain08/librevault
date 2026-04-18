@@ -12,6 +12,61 @@ message PubSubMessage {
   }
 }
 
+// ── Sync request/response (§2.3) ─────────────────────────────────────────────
+
+// Signed object metadata as exchanged between peers.
+message SignedMeta {
+  bytes meta      = 1;  // serialized ObjectMetadata
+  bytes signature = 2;  // Ed25519 signature by the folder signer key
+}
+
+// Identifies a specific file version: SHA3-256(encrypted_path) + mtime.
+message PathRevision {
+  bytes path_id  = 1;
+  int64 revision = 2;
+}
+
+message MetaRequest {
+  PathRevision revision = 1;
+}
+
+// bitfield: packed big-endian bits; bit i = 1 means chunk i is available locally.
+message MetaReply {
+  SignedMeta smeta    = 1;
+  bytes      bitfield = 2;
+}
+
+message BlockRequest {
+  bytes  ct_hash = 1;  // SHA3-256 of the encrypted chunk
+  uint32 offset  = 2;
+  uint32 size    = 3;
+}
+
+message BlockReply {
+  bytes  ct_hash = 1;
+  uint32 offset  = 2;
+  bytes  data    = 3;
+}
+
+// Outer envelope for the /librevault/sync/1.0.0 request_response protocol.
+// folder_id identifies which folder this exchange concerns so the responder
+// can route to the right storage and verify peer auth.
+message SyncRequest {
+  bytes folder_id = 1;
+  oneof request {
+    MetaRequest  meta_request  = 2;
+    BlockRequest block_request = 3;
+  }
+}
+
+message SyncResponse {
+  bytes folder_id = 1;
+  oneof response {
+    MetaReply  meta_reply  = 2;
+    BlockReply block_reply = 3;
+  }
+}
+
 // Bitmask constants for the capabilities field in FolderHandshake.
 // The proto enum documents bit positions; the wire field is uint32.
 enum PeerCapability {

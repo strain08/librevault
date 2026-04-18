@@ -9,7 +9,8 @@
 //! | Gossipsub | Pub/sub metadata broadcast |
 //! | Identify | Exchange protocol versions and addresses |
 //! | Kademlia | WAN DHT peer routing |
-//! | request_response | Folder auth handshake (§2.2) |
+//! | request_response (handshake) | Folder auth handshake (§2.2) |
+//! | request_response (sync) | Meta and block transfer (§2.3+) |
 //!
 //! Transport stack: TCP → Noise XX (mutual auth + encryption) → Yamux.
 //!
@@ -41,7 +42,7 @@ use libp2p::{
     swarm::{NetworkBehaviour, SwarmEvent},
     tcp, yamux,
 };
-use librevault_core::proto::FolderHandshake;
+use librevault_core::proto::{FolderHandshake, SyncRequest, SyncResponse};
 use librevault_core::secret::Secret;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
@@ -49,6 +50,8 @@ use tracing::{debug, info, warn};
 
 pub mod handshake;
 use handshake::{HandshakeCodec, HANDSHAKE_PROTOCOL, capabilities_for};
+pub mod sync_codec;
+use sync_codec::{SyncCodec, SYNC_PROTOCOL};
 
 const PROTOCOL_FAMILY: &str = "librevault/1.0.0";
 
@@ -109,6 +112,7 @@ struct NodeBehaviour {
     identify: identify::Behaviour,
     kad: kad::Behaviour<MemoryStore>,
     handshake: request_response::Behaviour<HandshakeCodec>,
+    sync: request_response::Behaviour<SyncCodec>,
 }
 
 impl NodeBehaviour {
@@ -144,7 +148,12 @@ impl NodeBehaviour {
             request_response::Config::default(),
         );
 
-        Self { mdns, gossipsub, identify, kad, handshake }
+        let sync = request_response::Behaviour::<SyncCodec>::new(
+            [(SYNC_PROTOCOL.to_string(), request_response::ProtocolSupport::Full)],
+            request_response::Config::default(),
+        );
+
+        Self { mdns, gossipsub, identify, kad, handshake, sync }
     }
 }
 
@@ -281,6 +290,10 @@ fn handle_swarm_event(
 
         SwarmEvent::Behaviour(NodeBehaviourEvent::Handshake(ev)) => {
             handle_handshake_event(swarm, state, ev);
+        }
+
+        SwarmEvent::Behaviour(NodeBehaviourEvent::Sync(ev)) => {
+            handle_sync_event(state, ev);
         }
 
         SwarmEvent::Behaviour(other) => {
@@ -451,4 +464,79 @@ fn on_handshake_response(state: &mut SwarmState, peer: PeerId, response: FolderH
         "Peer {peer} admitted to folder {} (initiator)",
         hex::encode(&response.folder_id)
     );
+}
+
+// ── Sync protocol event handler (§2.3 stub) ──────────────────────────────────
+
+/// Handle incoming sync protocol events.
+///
+/// Auth rule: only authenticated peers may exchange metadata or blocks.
+/// Requests from unauthenticated peers are silently dropped; the substream
+/// closes and the requester receives `OutboundFailure`.
+///
+/// Actual request handling (MetaRequest → MetaReply, BlockRequest → BlockReply)
+/// is implemented in §2.5 and §2.7/2.8 respectively.
+fn handle_sync_event(
+    state: &mut SwarmState,
+    event: request_response::Event<SyncRequest, SyncResponse>,
+) {
+    match event {
+        request_response::Event::Message {
+            peer,
+            message: request_response::Message::Request { request, .. },
+            ..
+        } => {
+            let folder_id = &request.folder_id;
+            let authenticated = state
+                .folders
+                .get(folder_id.as_slice())
+                .map(|f| f.authenticated_peers.contains(&peer))
+                .unwrap_or(false);
+
+            if !authenticated {
+                warn!(
+                    "Sync request from unauthenticated peer {peer} for folder {} — dropping",
+                    hex::encode(folder_id)
+                );
+                // ResponseChannel is dropped here; substream closes.
+                return;
+            }
+
+            // Authenticated — log and drop until §2.5/2.7 implement handlers.
+            debug!("Sync request from {peer} for folder {} — not yet handled", hex::encode(folder_id));
+        }
+
+        request_response::Event::Message {
+            peer,
+            message: request_response::Message::Response { response, .. },
+            ..
+        } => {
+            let folder_id = &response.folder_id;
+            let authenticated = state
+                .folders
+                .get(folder_id.as_slice())
+                .map(|f| f.authenticated_peers.contains(&peer))
+                .unwrap_or(false);
+
+            if !authenticated {
+                warn!(
+                    "Sync response from unauthenticated peer {peer} for folder {} — dropping",
+                    hex::encode(folder_id)
+                );
+                return;
+            }
+
+            debug!("Sync response from {peer} for folder {} — not yet handled", hex::encode(folder_id));
+        }
+
+        request_response::Event::OutboundFailure { peer, error, .. } => {
+            warn!("Sync send failure to {peer}: {error}");
+        }
+
+        request_response::Event::InboundFailure { peer, error, .. } => {
+            warn!("Sync receive failure from {peer}: {error}");
+        }
+
+        request_response::Event::ResponseSent { .. } => {}
+    }
 }
