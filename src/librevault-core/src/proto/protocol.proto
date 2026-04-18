@@ -1,14 +1,23 @@
 syntax = "proto3";
 package librevault.protocol.v1;
 
+// Broadcast: a new snapshot is indexed and available for download.
+// Receiving peers request MetaReply (§2.5) if they lack this revision.
 message HaveMeta {
-  bytes meta = 1;
-  bytes signature = 2;
+  PathRevision revision = 1;  // identifies the new snapshot
+  bytes        bitfield = 2;  // which chunks we currently hold (packed bits)
+}
+
+// Broadcast: an encrypted chunk is now available locally.
+// Receiving peers request BlockReply (§2.7/2.8) if they need this chunk.
+message HaveChunk {
+  bytes ct_hash = 1;  // SHA3-256 of the encrypted chunk
 }
 
 message PubSubMessage {
   oneof message {
-    HaveMeta have_meta = 1;
+    HaveMeta  have_meta  = 1;
+    HaveChunk have_chunk = 2;
   }
 }
 

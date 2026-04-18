@@ -42,7 +42,11 @@ use libp2p::{
     swarm::{NetworkBehaviour, SwarmEvent},
     tcp, yamux,
 };
-use librevault_core::proto::{FolderHandshake, SyncRequest, SyncResponse};
+use prost::Message as ProstMessage;
+use librevault_core::proto::{
+    FolderHandshake, HaveChunk, HaveMeta, PathRevision, PubSubMessage, SyncRequest, SyncResponse,
+    pub_sub_message,
+};
 use librevault_core::secret::Secret;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
@@ -54,6 +58,16 @@ pub mod sync_codec;
 use sync_codec::{SyncCodec, SYNC_PROTOCOL};
 
 const PROTOCOL_FAMILY: &str = "librevault/1.0.0";
+
+// ── Gossipsub topic helpers ───────────────────────────────────────────────────
+
+fn have_meta_topic(folder_id: &[u8]) -> gossipsub::IdentTopic {
+    gossipsub::IdentTopic::new(format!("have_meta/{}", hex::encode(folder_id)))
+}
+
+fn have_chunk_topic(folder_id: &[u8]) -> gossipsub::IdentTopic {
+    gossipsub::IdentTopic::new(format!("have_chunk/{}", hex::encode(folder_id)))
+}
 
 // ── Public config types ───────────────────────────────────────────────────────
 
@@ -74,6 +88,17 @@ pub enum P2PCmd {
     GetAuthPeers {
         folder_id: Vec<u8>,
         reply: oneshot::Sender<HashSet<PeerId>>,
+    },
+    /// Broadcast a HaveMeta announcement on the folder's gossipsub topic (§2.4).
+    PublishHaveMeta {
+        folder_id: Vec<u8>,
+        path_revision: PathRevision,
+        bitfield: Vec<u8>,
+    },
+    /// Broadcast a HaveChunk announcement on the folder's gossipsub topic (§2.4).
+    PublishHaveChunk {
+        folder_id: Vec<u8>,
+        ct_hash: Vec<u8>,
     },
 }
 
@@ -100,6 +125,27 @@ impl P2PHandle {
         let (tx, rx) = oneshot::channel();
         let _ = self.cmd_tx.send(P2PCmd::GetAuthPeers { folder_id, reply: tx }).await;
         rx.await.unwrap_or_default()
+    }
+
+    /// Broadcast a HaveMeta announcement for `folder_id` (§2.4).
+    pub async fn publish_have_meta(
+        &self,
+        folder_id: Vec<u8>,
+        path_revision: PathRevision,
+        bitfield: Vec<u8>,
+    ) {
+        let _ = self
+            .cmd_tx
+            .send(P2PCmd::PublishHaveMeta { folder_id, path_revision, bitfield })
+            .await;
+    }
+
+    /// Broadcast a HaveChunk announcement for `folder_id` (§2.4).
+    pub async fn publish_have_chunk(&self, folder_id: Vec<u8>, ct_hash: Vec<u8>) {
+        let _ = self
+            .cmd_tx
+            .send(P2PCmd::PublishHaveChunk { folder_id, ct_hash })
+            .await;
     }
 }
 
@@ -163,12 +209,18 @@ struct FolderState {
     secret: Secret,
     folder_id: Vec<u8>,
     authenticated_peers: HashSet<PeerId>,
+    /// TopicHash for the `have_meta/{folder_id_hex}` gossipsub topic.
+    have_meta_topic: gossipsub::TopicHash,
+    /// TopicHash for the `have_chunk/{folder_id_hex}` gossipsub topic.
+    have_chunk_topic: gossipsub::TopicHash,
 }
 
 struct SwarmState {
     local_peer_id: PeerId,
     folders: HashMap<Vec<u8>, FolderState>,
     listen_addrs: Vec<Multiaddr>,
+    /// Reverse index: gossipsub TopicHash → folder_id for fast message routing.
+    topic_index: HashMap<gossipsub::TopicHash, Vec<u8>>,
 }
 
 // ── Entry point ───────────────────────────────────────────────────────────────
@@ -205,12 +257,39 @@ pub fn spawn_p2p(id_keys: Keypair, folders: Vec<FolderConfig>) -> P2PHandle {
         .into_iter()
         .map(|fc| {
             let folder_id = fc.secret.get_id();
+            let hmt = have_meta_topic(&folder_id);
+            let hct = have_chunk_topic(&folder_id);
             let state = FolderState {
                 folder_id: folder_id.clone(),
                 secret: fc.secret,
                 authenticated_peers: HashSet::new(),
+                have_meta_topic: hmt.hash(),
+                have_chunk_topic: hct.hash(),
             };
             (folder_id, state)
+        })
+        .collect();
+
+    // Subscribe to gossipsub topics for each folder.
+    for fs in folder_map.values() {
+        let hmt = have_meta_topic(&fs.folder_id);
+        let hct = have_chunk_topic(&fs.folder_id);
+        swarm.behaviour_mut().gossipsub.subscribe(&hmt).expect("gossipsub subscribe");
+        swarm.behaviour_mut().gossipsub.subscribe(&hct).expect("gossipsub subscribe");
+        info!(
+            "Subscribed to gossipsub topics for folder {}",
+            hex::encode(&fs.folder_id)
+        );
+    }
+
+    // Build reverse topic → folder_id index.
+    let topic_index: HashMap<gossipsub::TopicHash, Vec<u8>> = folder_map
+        .values()
+        .flat_map(|fs| {
+            [
+                (fs.have_meta_topic.clone(), fs.folder_id.clone()),
+                (fs.have_chunk_topic.clone(), fs.folder_id.clone()),
+            ]
         })
         .collect();
 
@@ -218,6 +297,7 @@ pub fn spawn_p2p(id_keys: Keypair, folders: Vec<FolderConfig>) -> P2PHandle {
         local_peer_id,
         folders: folder_map,
         listen_addrs: Vec::new(),
+        topic_index,
     };
 
     let (cmd_tx, mut cmd_rx) = mpsc::channel::<P2PCmd>(64);
@@ -244,6 +324,18 @@ pub fn spawn_p2p(id_keys: Keypair, folders: Vec<FolderConfig>) -> P2PHandle {
                                 .map(|f| f.authenticated_peers.clone())
                                 .unwrap_or_default();
                             let _ = reply.send(peers);
+                        }
+                        Some(P2PCmd::PublishHaveMeta { folder_id, path_revision, bitfield }) => {
+                            publish_have_meta(
+                                &mut swarm,
+                                &swarm_state,
+                                &folder_id,
+                                path_revision,
+                                bitfield,
+                            );
+                        }
+                        Some(P2PCmd::PublishHaveChunk { folder_id, ct_hash }) => {
+                            publish_have_chunk(&mut swarm, &swarm_state, &folder_id, ct_hash);
                         }
                         None => break,
                     }
@@ -294,6 +386,10 @@ fn handle_swarm_event(
 
         SwarmEvent::Behaviour(NodeBehaviourEvent::Sync(ev)) => {
             handle_sync_event(state, ev);
+        }
+
+        SwarmEvent::Behaviour(NodeBehaviourEvent::Gossipsub(ev)) => {
+            handle_gossipsub_event(state, ev);
         }
 
         SwarmEvent::Behaviour(other) => {
@@ -464,6 +560,156 @@ fn on_handshake_response(state: &mut SwarmState, peer: PeerId, response: FolderH
         "Peer {peer} admitted to folder {} (initiator)",
         hex::encode(&response.folder_id)
     );
+}
+
+// ── Gossipsub event handler (§2.4) ───────────────────────────────────────────
+
+fn handle_gossipsub_event(state: &mut SwarmState, event: gossipsub::Event) {
+    match event {
+        gossipsub::Event::Message { propagation_source, message, .. } => {
+            on_gossipsub_message(state, propagation_source, message);
+        }
+        gossipsub::Event::Subscribed { peer_id, topic } => {
+            debug!("Peer {peer_id} subscribed to {topic}");
+        }
+        gossipsub::Event::Unsubscribed { peer_id, topic } => {
+            debug!("Peer {peer_id} unsubscribed from {topic}");
+        }
+        gossipsub::Event::GossipsubNotSupported { peer_id } => {
+            debug!("Peer {peer_id} does not support gossipsub");
+        }
+        gossipsub::Event::SlowPeer { peer_id, .. } => {
+            debug!("Peer {peer_id} is a slow gossipsub peer");
+        }
+    }
+}
+
+fn on_gossipsub_message(
+    state: &mut SwarmState,
+    _propagation_source: PeerId,
+    message: gossipsub::Message,
+) {
+    let folder_id = match state.topic_index.get(&message.topic) {
+        Some(id) => id.clone(),
+        None => {
+            warn!("Gossipsub message on unknown topic {:?} — ignoring", message.topic);
+            return;
+        }
+    };
+
+    // ValidationMode::Strict guarantees source is always present.
+    let source = match message.source {
+        Some(s) => s,
+        None => {
+            warn!("Anonymous gossipsub message — dropping");
+            return;
+        }
+    };
+
+    let authenticated = state
+        .folders
+        .get(&folder_id)
+        .map(|f| f.authenticated_peers.contains(&source))
+        .unwrap_or(false);
+
+    if !authenticated {
+        warn!(
+            "Gossipsub from unauthenticated peer {source} for folder {} — dropping",
+            hex::encode(&folder_id)
+        );
+        return;
+    }
+
+    let pub_sub = match PubSubMessage::decode(message.data.as_ref()) {
+        Ok(m) => m,
+        Err(e) => {
+            warn!("Failed to decode PubSubMessage from {source}: {e}");
+            return;
+        }
+    };
+
+    match pub_sub.message {
+        Some(pub_sub_message::Message::HaveMeta(hm)) => {
+            debug!(
+                "HaveMeta from {source} for folder {} — revision {:?} bitfield {} bytes",
+                hex::encode(&folder_id),
+                hm.revision,
+                hm.bitfield.len(),
+            );
+            // §2.5: MetaDownloader will request this revision if unknown.
+        }
+        Some(pub_sub_message::Message::HaveChunk(hc)) => {
+            debug!(
+                "HaveChunk from {source} for folder {} — ct_hash {}",
+                hex::encode(&folder_id),
+                hex::encode(&hc.ct_hash),
+            );
+            // §2.7/2.8: Downloader will request this block if needed.
+        }
+        None => {
+            warn!("Empty PubSubMessage from {source}");
+        }
+    }
+}
+
+// ── Gossipsub publish helpers (§2.4) ─────────────────────────────────────────
+
+fn publish_have_meta(
+    swarm: &mut libp2p::Swarm<NodeBehaviour>,
+    state: &SwarmState,
+    folder_id: &[u8],
+    path_revision: PathRevision,
+    bitfield: Vec<u8>,
+) {
+    let folder = match state.folders.get(folder_id) {
+        Some(f) => f,
+        None => {
+            warn!("PublishHaveMeta: unknown folder {}", hex::encode(folder_id));
+            return;
+        }
+    };
+    let topic = folder.have_meta_topic.clone();
+    let data = PubSubMessage {
+        message: Some(pub_sub_message::Message::HaveMeta(HaveMeta {
+            revision: Some(path_revision),
+            bitfield,
+        })),
+    }
+    .encode_to_vec();
+    match swarm.behaviour_mut().gossipsub.publish(topic, data) {
+        Ok(_) => debug!("Published HaveMeta for folder {}", hex::encode(folder_id)),
+        Err(gossipsub::PublishError::NoPeersSubscribedToTopic) => {
+            debug!("HaveMeta not forwarded — no gossipsub mesh peers yet");
+        }
+        Err(e) => warn!("Failed to publish HaveMeta: {e}"),
+    }
+}
+
+fn publish_have_chunk(
+    swarm: &mut libp2p::Swarm<NodeBehaviour>,
+    state: &SwarmState,
+    folder_id: &[u8],
+    ct_hash: Vec<u8>,
+) {
+    let folder = match state.folders.get(folder_id) {
+        Some(f) => f,
+        None => {
+            warn!("PublishHaveChunk: unknown folder {}", hex::encode(folder_id));
+            return;
+        }
+    };
+    let topic = folder.have_chunk_topic.clone();
+    let data = PubSubMessage {
+        message: Some(pub_sub_message::Message::HaveChunk(HaveChunk { ct_hash })),
+    }
+    .encode_to_vec();
+    match swarm.behaviour_mut().gossipsub.publish(topic, data) {
+        Ok(_) => debug!("Published HaveChunk for folder {}", hex::encode(folder_id)),
+        Err(gossipsub::PublishError::NoPeersSubscribedToTopic) => {
+            debug!("HaveChunk not forwarded — no gossipsub mesh peers yet");
+        }
+        Err(e) => warn!("Failed to publish HaveChunk: {e}"),
+    }
 }
 
 // ── Sync protocol event handler (§2.3 stub) ──────────────────────────────────
