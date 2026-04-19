@@ -114,7 +114,12 @@ async fn main() {
                 .iter()
                 .filter_map(|entry| {
                     Secret::from_str(&entry.secret)
-                        .map(|secret| FolderConfig { secret, meta_store: None })
+                        .map(|secret| FolderConfig {
+                            secret,
+                            meta_store: None,
+                            dss: None,
+                            chunk_store: None,
+                        })
                         .map_err(|e| {
                             tracing::warn!("Invalid secret for {:?}: {e:?}", entry.path);
                             e

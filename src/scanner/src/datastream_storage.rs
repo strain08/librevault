@@ -3,11 +3,12 @@
 //! Both types share the same [`DB`] instance under different key prefixes:
 //! - `"bucket.datastream:"` for [`DataStream`]
 //! - `"bucket.chunk:"` for [`ChunkMetadata`]
+//! - `"bucket.ct_to_chunk:"` for mapping ciphertext hash to [`ChunkMetadata`] hash
 
 use std::sync::Arc;
 
 use librevault_core::proto::{ChunkMetadata, DataStream, ReferenceHash};
-use rocksdb::DB;
+use rocksdb::{DB, WriteBatch};
 
 use crate::rdb::RocksDBObjectCRUD;
 
@@ -52,11 +53,35 @@ impl DataStreamStorage {
         self.get_entity(refh)
     }
 
+    /// Look up a [`ChunkMetadata`] hash by its ciphertext hash (`ct_hash`).
+    pub fn resolve_chunk_md_by_ct_hash(&self, ct_hash: &ReferenceHash) -> Option<ReferenceHash> {
+        let prefix = "bucket.ct_to_chunk:";
+        let key = format!("{}{}", prefix, hex::encode(ct_hash.as_ref()));
+        self.db.get(key).ok().flatten().map(|v| ReferenceHash { multihash: v })
+    }
+
     pub fn put_datastream(&self, datastream: &DataStream) {
         self.put_entity(datastream);
     }
 
     pub fn put_chunk_md(&self, chunk_md: &ChunkMetadata) {
-        self.put_entity(chunk_md);
+        use librevault_core::indexer::reference::ReferenceMaker;
+        let (_, refh) = chunk_md.reference();
+        
+        let mut batch = WriteBatch::default();
+        
+        // 1. Put ChunkMetadata
+        let prefix = "bucket.chunk:";
+        let key = format!("{}{}", prefix, hex::encode(refh.as_ref()));
+        batch.put(key, prost::Message::encode_to_vec(chunk_md));
+
+        // 2. Put ct_hash index
+        if let Some(ct_hash) = &chunk_md.chunk {
+            let prefix = "bucket.ct_to_chunk:";
+            let key = format!("{}{}", prefix, hex::encode(ct_hash.as_ref()));
+            batch.put(key, refh.as_ref());
+        }
+
+        self.db.write(batch).unwrap();
     }
 }

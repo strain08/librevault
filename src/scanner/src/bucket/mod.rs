@@ -239,10 +239,15 @@ pub async fn spawn_bucket(
                 p2p_tx.clone(),
                 secrets,
             );
-            // Register the downloader's channel with the P2P layer.
+            // Register the downloader's channel and uploader stores with the P2P layer.
             let _ = p2p_tx.try_send(P2PCmd::RegisterDownloader {
                 folder_id: fid.clone(),
                 tx: dl.cmd_tx.clone(),
+            });
+            let _ = p2p_tx.try_send(P2PCmd::RegisterUploader {
+                folder_id: fid.clone(),
+                dss: dss.clone(),
+                chunk_store: Arc::new(OpenStorage::new(ms.clone(), dss.clone())),
             });
             Some(dl)
         }

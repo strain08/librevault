@@ -52,13 +52,17 @@ use libp2p::{
     tcp, yamux,
 };
 use prost::Message as ProstMessage;
+use librevault_core::indexer::reference::ReferenceExt;
 use librevault_core::proto::{
-    BlockRequest, FolderHandshake, HaveChunk, HaveMeta, MetaReply, MetaRequest, ObjectMetadata,
-    PathRevision, PubSubMessage, SyncRequest, SyncResponse,
-    pub_sub_message, sync_request, sync_response,
+    BlockReply, BlockRequest, EncryptedData, FolderHandshake, HaveChunk,
+    HaveMeta, MetaReply, MetaRequest, ObjectMetadata, PathRevision, PubSubMessage, ReferenceHash,
+    SyncRequest, SyncResponse, pub_sub_message, sync_request, sync_response,
 };
 
+use crate::chunkstorage::ChunkProvider;
+use crate::datastream_storage::DataStreamStorage;
 use crate::downloader::DownloaderCmd;
+use librevault_core::encryption::EncryptedDataExt;
 use librevault_core::secret::Secret;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
@@ -98,6 +102,12 @@ pub struct FolderConfig {
     ///
     /// When `None`, all meta sync operations are skipped.
     pub meta_store: Option<Arc<SignedMetaStorage>>,
+    /// Optional store for `DataStream` and `ChunkMetadata` messages.
+    /// Required for §2.8 Chunk uploader to resolve `ct_hash` to `ChunkMetadata`.
+    pub dss: Option<Arc<DataStreamStorage>>,
+    /// Optional chunk provider for serving blocks to peers (§2.8).
+    /// Typically an `OpenStorage` or `ChainStorage` wrapping multiple tiers.
+    pub chunk_store: Option<Arc<dyn ChunkProvider>>,
 }
 
 // ── Commands ──────────────────────────────────────────────────────────────────
@@ -144,6 +154,20 @@ pub enum P2PCmd {
     RegisterDownloader {
         folder_id: Vec<u8>,
         tx: mpsc::Sender<DownloaderCmd>,
+    },
+    /// Register the Uploader stores for a folder (§2.8).
+    ///
+    /// Called by the bucket after its stores are opened so the P2P layer can
+    /// serve `BlockRequest` messages using the local filesystem.
+    RegisterUploader {
+        folder_id: Vec<u8>,
+        dss: Arc<DataStreamStorage>,
+        chunk_store: Arc<dyn ChunkProvider>,
+    },
+    /// Send a `SyncResponse` back to a peer in response to a background request (§2.8).
+    SendSyncResponse {
+        channel: request_response::ResponseChannel<SyncResponse>,
+        response: SyncResponse,
     },
 }
 
@@ -275,6 +299,10 @@ struct FolderState {
     have_chunk_topic: gossipsub::TopicHash,
     /// Persistent store for received and locally indexed `SignedMeta` records.
     meta_store: Option<Arc<SignedMetaStorage>>,
+    /// Store for `DataStream` and `ChunkMetadata` records (§2.8).
+    dss: Option<Arc<DataStreamStorage>>,
+    /// Chunk provider for serving blocks to peers (§2.8).
+    chunk_store: Option<Arc<dyn ChunkProvider>>,
     /// Channel to the folder's Downloader task (§2.7).  `None` until
     /// `P2PCmd::RegisterDownloader` is received from the bucket.
     downloader_tx: Option<mpsc::Sender<DownloaderCmd>>,
@@ -352,6 +380,8 @@ pub fn spawn_p2p(id_keys: Keypair, folders: Vec<FolderConfig>) -> P2PHandle {
                 have_meta_topic: hmt.hash(),
                 have_chunk_topic: hct.hash(),
                 meta_store: fc.meta_store,
+                dss: fc.dss,
+                chunk_store: fc.chunk_store,
                 downloader_tx: None,
             };
             (folder_id, state)
@@ -390,12 +420,16 @@ pub fn spawn_p2p(id_keys: Keypair, folders: Vec<FolderConfig>) -> P2PHandle {
     };
 
     let (cmd_tx, mut cmd_rx) = mpsc::channel::<P2PCmd>(64);
+    let swarm_state = Arc::new(tokio::sync::Mutex::new(swarm_state));
+    let state_for_task = swarm_state.clone();
+    let cmd_tx_for_task = cmd_tx.clone();
 
     let task = tokio::spawn(async move {
         loop {
             tokio::select! {
                 event = swarm.select_next_some() => {
-                    handle_swarm_event(&mut swarm, &mut swarm_state, event);
+                    let mut state_guard = state_for_task.lock().await;
+                    handle_swarm_event(&mut swarm, &mut state_guard, state_for_task.clone(), event, &cmd_tx_for_task);
                 }
                 cmd = cmd_rx.recv() => {
                     match cmd {
@@ -405,33 +439,38 @@ pub fn spawn_p2p(id_keys: Keypair, folders: Vec<FolderConfig>) -> P2PHandle {
                             }
                         }
                         Some(P2PCmd::GetListenAddrs(reply)) => {
-                            let _ = reply.send(swarm_state.listen_addrs.clone());
+                            let state_guard = state_for_task.lock().await;
+                            let _ = reply.send(state_guard.listen_addrs.clone());
                         }
                         Some(P2PCmd::GetAuthPeers { folder_id, reply }) => {
-                            let peers = swarm_state.folders
+                            let state_guard = state_for_task.lock().await;
+                            let peers = state_guard.folders
                                 .get(&folder_id)
                                 .map(|f| f.authenticated_peers.clone())
                                 .unwrap_or_default();
                             let _ = reply.send(peers);
                         }
                         Some(P2PCmd::GetAllPeersLwtCapable { folder_id, reply }) => {
-                            let capable = swarm_state.folders
+                            let state_guard = state_for_task.lock().await;
+                            let capable = state_guard.folders
                                 .get(&folder_id)
                                 .map(|f| f.all_peers_lwt_capable())
                                 .unwrap_or(false);
                             let _ = reply.send(capable);
                         }
                         Some(P2PCmd::PublishHaveMeta { folder_id, path_revision, bitfield }) => {
+                            let state_guard = state_for_task.lock().await;
                             publish_have_meta(
                                 &mut swarm,
-                                &swarm_state,
+                                &state_guard,
                                 &folder_id,
                                 path_revision,
                                 bitfield,
                             );
                         }
                         Some(P2PCmd::PublishHaveChunk { folder_id, ct_hash }) => {
-                            publish_have_chunk(&mut swarm, &swarm_state, &folder_id, ct_hash);
+                            let state_guard = state_for_task.lock().await;
+                            publish_have_chunk(&mut swarm, &state_guard, &folder_id, ct_hash);
                         }
                         Some(P2PCmd::SendBlockRequest { peer_id, folder_id, ct_hash, offset, size }) => {
                             let req = SyncRequest {
@@ -443,10 +482,12 @@ pub fn spawn_p2p(id_keys: Keypair, folders: Vec<FolderConfig>) -> P2PHandle {
                                 })),
                             };
                             let req_id = swarm.behaviour_mut().sync.send_request(&peer_id, req);
-                            swarm_state.pending_block_reqs.insert(req_id, (peer_id, folder_id, ct_hash));
+                            let mut state_guard = state_for_task.lock().await;
+                            state_guard.pending_block_reqs.insert(req_id, (peer_id, folder_id, ct_hash));
                         }
                         Some(P2PCmd::RegisterDownloader { folder_id, tx }) => {
-                            if let Some(fs) = swarm_state.folders.get_mut(&folder_id) {
+                            let mut state_guard = state_for_task.lock().await;
+                            if let Some(fs) = state_guard.folders.get_mut(&folder_id) {
                                 debug!(
                                     "RegisterDownloader for folder {}",
                                     hex::encode(&folder_id),
@@ -458,6 +499,25 @@ pub fn spawn_p2p(id_keys: Keypair, folders: Vec<FolderConfig>) -> P2PHandle {
                                     hex::encode(&folder_id),
                                 );
                             }
+                        }
+                        Some(P2PCmd::RegisterUploader { folder_id, dss, chunk_store }) => {
+                            let mut state_guard = state_for_task.lock().await;
+                            if let Some(fs) = state_guard.folders.get_mut(&folder_id) {
+                                debug!(
+                                    "RegisterUploader for folder {}",
+                                    hex::encode(&folder_id),
+                                );
+                                fs.dss = Some(dss);
+                                fs.chunk_store = Some(chunk_store);
+                            } else {
+                                warn!(
+                                    "RegisterUploader: unknown folder {}",
+                                    hex::encode(&folder_id),
+                                );
+                            }
+                        }
+                        Some(P2PCmd::SendSyncResponse { channel, response }) => {
+                            let _ = swarm.behaviour_mut().sync.send_response(channel, response);
                         }
                         None => break,
                     }
@@ -474,7 +534,9 @@ pub fn spawn_p2p(id_keys: Keypair, folders: Vec<FolderConfig>) -> P2PHandle {
 fn handle_swarm_event(
     swarm: &mut libp2p::Swarm<NodeBehaviour>,
     state: &mut SwarmState,
+    state_arc: Arc<tokio::sync::Mutex<SwarmState>>,
     event: SwarmEvent<NodeBehaviourEvent>,
+    cmd_tx: &mpsc::Sender<P2PCmd>,
 ) {
     match event {
         SwarmEvent::NewListenAddr { address, .. } => {
@@ -511,7 +573,7 @@ fn handle_swarm_event(
         }
 
         SwarmEvent::Behaviour(NodeBehaviourEvent::Sync(ev)) => {
-            handle_sync_event(swarm, state, ev);
+            handle_sync_event(swarm, state, state_arc, ev, cmd_tx);
         }
 
         SwarmEvent::Behaviour(NodeBehaviourEvent::Gossipsub(ev)) => {
@@ -915,7 +977,9 @@ fn publish_have_chunk(
 fn handle_sync_event(
     swarm: &mut libp2p::Swarm<NodeBehaviour>,
     state: &mut SwarmState,
+    state_arc: Arc<tokio::sync::Mutex<SwarmState>>,
     event: request_response::Event<SyncRequest, SyncResponse>,
+    cmd_tx: &mpsc::Sender<P2PCmd>,
 ) {
     match event {
         request_response::Event::Message {
@@ -944,12 +1008,8 @@ fn handle_sync_event(
                     on_meta_request(swarm, state, peer, &folder_id, meta_req, channel);
                 }
                 Some(sync_request::Request::BlockRequest(block_req)) => {
-                    debug!(
-                        "BlockRequest from {peer} for folder {} ct_hash={} — §2.8 uploader not yet implemented",
-                        hex::encode(&folder_id),
-                        hex::encode(&block_req.ct_hash),
-                    );
-                    // ResponseChannel dropped — peer receives OutboundFailure.
+                    let cmd_tx = cmd_tx.clone();
+                    tokio::spawn(on_block_request(state_arc, peer, folder_id, block_req, channel, cmd_tx));
                 }
                 None => {
                     warn!("Empty SyncRequest from {peer} for folder {}", hex::encode(&folder_id));
@@ -1025,6 +1085,105 @@ fn handle_sync_event(
 
         request_response::Event::ResponseSent { .. } => {}
     }
+}
+
+/// Respond to a `BlockRequest` with a `BlockReply` containing the encrypted chunk (§2.8).
+///
+/// This is a background task because chunk retrieval from disk is async.
+async fn on_block_request(
+    state: Arc<tokio::sync::Mutex<SwarmState>>,
+    peer: PeerId,
+    folder_id: Vec<u8>,
+    block_req: BlockRequest,
+    channel: request_response::ResponseChannel<SyncResponse>,
+    cmd_tx: mpsc::Sender<P2PCmd>,
+) {
+    let ct_hash = ReferenceHash { multihash: block_req.ct_hash.clone() };
+
+    // 1. Resolve ct_hash → ChunkMetadata and clone everything needed for async work.
+    //    The lock is released before any I/O so the swarm event loop is not stalled.
+    let (chunk_md_refh, chunk_md, chunk_store, enc_key) = {
+        let state_guard = state.lock().await;
+        let folder = match state_guard.folders.get(&folder_id) {
+            Some(f) => f,
+            None => return,
+        };
+
+        if !folder.authenticated_peers.contains(&peer) {
+            warn!(
+                "BlockRequest from unauthenticated peer {} for folder {} — dropping",
+                peer,
+                hex::encode(&folder_id),
+            );
+            return;
+        }
+
+        let dss = match &folder.dss {
+            Some(d) => d,
+            None => return,
+        };
+
+        let chunk_store = match &folder.chunk_store {
+            Some(c) => c.clone(),
+            None => return,
+        };
+
+        let chunk_md_refh = match dss.resolve_chunk_md_by_ct_hash(&ct_hash) {
+            Some(r) => r,
+            None => return,
+        };
+
+        let chunk_md = match dss.get_chunk_md(&chunk_md_refh) {
+            Some(m) => m,
+            None => return,
+        };
+
+        let enc_key = match folder.secret.get_symmetric_key() {
+            Ok(k) => k.to_vec(),
+            Err(e) => {
+                warn!("on_block_request: cannot derive symmetric key: {e:?}");
+                return;
+            }
+        };
+
+        (chunk_md_refh, chunk_md, chunk_store, enc_key)
+        // state_guard dropped here — lock released before any async I/O
+    };
+
+    let enc_meta = match chunk_md.encryption_metadata {
+        Some(m) => m,
+        None => {
+            warn!("on_block_request: ChunkMetadata missing encryption_metadata for ct_hash {}", hex::encode(&block_req.ct_hash));
+            return;
+        }
+    };
+
+    // 2. Retrieve plaintext from storage (async disk I/O, no lock held).
+    let result = match chunk_store.get(&chunk_md_refh, None).await {
+        Ok(r) => r,
+        Err(_) => return,
+    };
+
+    // 3. Re-encrypt to reproduce the ciphertext matching ct_hash.
+    let enc_data = EncryptedData::encrypt(&result.chunk, &enc_key, enc_meta);
+
+    let actual_ct_hash = ReferenceHash::from_serialized(&enc_data.ciphertext);
+    if actual_ct_hash != ct_hash {
+        warn!("on_block_request: ct_hash mismatch on re-encrypt for folder {}", hex::encode(&folder_id));
+        return;
+    }
+
+    // 4. Send the reply back through the swarm.
+    let response = SyncResponse {
+        folder_id,
+        response: Some(sync_response::Response::BlockReply(BlockReply {
+            ct_hash: block_req.ct_hash,
+            offset: block_req.offset,
+            data: enc_data.ciphertext,
+        })),
+    };
+
+    let _ = cmd_tx.send(P2PCmd::SendSyncResponse { channel, response }).await;
 }
 
 /// Respond to a `MetaRequest` with a `MetaReply` containing the stored `SignedMeta` (§2.5).

@@ -70,11 +70,21 @@ async fn meta_sync_two_nodes() {
     // Spawn nodes.
     let node_a = spawn_p2p(
         Keypair::generate_ed25519(),
-        vec![FolderConfig { secret: secret.clone(), meta_store: Some(store_a.clone()) }],
+        vec![FolderConfig {
+            secret: secret.clone(),
+            meta_store: Some(store_a.clone()),
+            dss: None,
+            chunk_store: None,
+        }],
     );
     let node_b = spawn_p2p(
         Keypair::generate_ed25519(),
-        vec![FolderConfig { secret: secret.clone(), meta_store: Some(store_b.clone()) }],
+        vec![FolderConfig {
+            secret: secret.clone(),
+            meta_store: Some(store_b.clone()),
+            dss: None,
+            chunk_store: None,
+        }],
     );
 
     // Wait for node_a to bind.
@@ -164,11 +174,21 @@ async fn no_request_when_already_have_revision() {
 
     let node_a = spawn_p2p(
         Keypair::generate_ed25519(),
-        vec![FolderConfig { secret: secret.clone(), meta_store: Some(store_a) }],
+        vec![FolderConfig {
+            secret: secret.clone(),
+            meta_store: Some(store_a),
+            dss: None,
+            chunk_store: None,
+        }],
     );
     let node_b = spawn_p2p(
         Keypair::generate_ed25519(),
-        vec![FolderConfig { secret: secret.clone(), meta_store: Some(store_b.clone()) }],
+        vec![FolderConfig {
+            secret: secret.clone(),
+            meta_store: Some(store_b.clone()),
+            dss: None,
+            chunk_store: None,
+        }],
     );
 
     let addr_a = timeout(Duration::from_secs(5), async {
