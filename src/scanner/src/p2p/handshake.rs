@@ -56,7 +56,7 @@ pub fn capabilities_for(secret: &Secret, time_trusted: bool, mtime_precise: bool
 /// round-trip preserves sub-second precision.  Returns `true` when the filesystem
 /// records mtime with at least 1 µs (1,000 ns) precision.
 pub fn detect_mtime_precise(folder_root: &std::path::Path) -> bool {
-    use std::time::{Duration, SystemTime};
+    
     let tmp = folder_root.join(".librevault_mtime_probe");
     if std::fs::write(&tmp, b"").is_err() {
         return false;

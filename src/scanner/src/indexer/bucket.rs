@@ -17,7 +17,7 @@ use librevault_core::indexer::reference::ReferenceMaker;
 use librevault_core::proto::{snapshot, ReferenceHash, Snapshot};
 use slab::Slab;
 use tokio::sync::mpsc;
-use tracing::{debug, warn};
+use tracing::debug;
 
 use crate::chunkstorage::materialized::MaterializedFolder;
 use crate::datastream_storage::DataStreamStorage;

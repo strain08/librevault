@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use librevault_core::proto::{ObjectMetadata, ReferenceHash};
+use librevault_core::proto::ObjectMetadata;
 use rocksdb::DB;
 
 use crate::rdb::RocksDBObjectCRUD;

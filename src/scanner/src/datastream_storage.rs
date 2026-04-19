@@ -6,7 +6,6 @@
 
 use std::sync::Arc;
 
-use librevault_core::indexer::reference::ReferenceMaker;
 use librevault_core::proto::{ChunkMetadata, DataStream, ReferenceHash};
 use rocksdb::DB;
 

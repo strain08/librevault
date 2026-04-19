@@ -13,7 +13,6 @@
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, BufReader, Read};
-use std::sync::Arc;
 
 use fastcdc::v2020::StreamCDC;
 use librevault_core::encryption::{EncryptedDataExt, Initialize};
