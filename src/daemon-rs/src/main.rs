@@ -123,14 +123,22 @@ async fn main() {
                 })
                 .collect();
 
-            let _p2p = p2p::spawn_p2p(id_keys, folder_configs);
+            let p2p = p2p::spawn_p2p(id_keys, folder_configs);
+            let p2p_cmd_tx = p2p.cmd_tx();
 
             let mut buckets: Vec<BucketHandle> = Vec::new();
             for entry in &cfg.buckets {
                 info!("Spawning bucket: {:?}", entry.path);
-                let handle = spawn_bucket(entry.path.clone(), BucketConfig::default()).await;
+                let secret = Secret::from_str(&entry.secret).ok();
+                let handle = spawn_bucket(
+                    entry.path.clone(),
+                    BucketConfig::default(),
+                    Some(p2p_cmd_tx.clone()),
+                    secret,
+                ).await;
                 buckets.push(handle);
             }
+            let _p2p = p2p;
             let _buckets = buckets;
 
             tokio::select! {
@@ -141,7 +149,12 @@ async fn main() {
         }
 
         Commands::MakeSnapshot => {
-            let bucket = spawn_bucket(Path::new(".").to_path_buf(), BucketConfig::default()).await;
+            let bucket = spawn_bucket(
+                Path::new(".").to_path_buf(),
+                BucketConfig::default(),
+                None,
+                None,
+            ).await;
             bucket.reindex_all().await;
             sleep(Duration::from_secs(60 * 10)).await;
         }

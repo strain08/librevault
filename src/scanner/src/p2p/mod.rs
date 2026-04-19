@@ -53,10 +53,12 @@ use libp2p::{
 };
 use prost::Message as ProstMessage;
 use librevault_core::proto::{
-    FolderHandshake, HaveChunk, HaveMeta, MetaReply, MetaRequest, ObjectMetadata, PathRevision,
-    PubSubMessage, SyncRequest, SyncResponse,
+    BlockRequest, FolderHandshake, HaveChunk, HaveMeta, MetaReply, MetaRequest, ObjectMetadata,
+    PathRevision, PubSubMessage, SyncRequest, SyncResponse,
     pub_sub_message, sync_request, sync_response,
 };
+
+use crate::downloader::DownloaderCmd;
 use librevault_core::secret::Secret;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
@@ -127,6 +129,22 @@ pub enum P2PCmd {
         folder_id: Vec<u8>,
         ct_hash: Vec<u8>,
     },
+    /// Send a `BlockRequest` to `peer_id` via the sync protocol (§2.7).
+    SendBlockRequest {
+        peer_id: PeerId,
+        folder_id: Vec<u8>,
+        ct_hash: Vec<u8>,
+        offset: u32,
+        size: u32,
+    },
+    /// Register the Downloader command channel for a folder.
+    ///
+    /// Called by the bucket after its Downloader is spawned so the P2P layer
+    /// can forward `HaveChunk` announcements and `BlockReply` messages to it.
+    RegisterDownloader {
+        folder_id: Vec<u8>,
+        tx: mpsc::Sender<DownloaderCmd>,
+    },
 }
 
 // ── Handle ────────────────────────────────────────────────────────────────────
@@ -181,6 +199,11 @@ impl P2PHandle {
             .cmd_tx
             .send(P2PCmd::PublishHaveChunk { folder_id, ct_hash })
             .await;
+    }
+
+    /// Return a clone of the command sender for use by other tasks (e.g. Downloader).
+    pub fn cmd_tx(&self) -> mpsc::Sender<P2PCmd> {
+        self.cmd_tx.clone()
     }
 }
 
@@ -252,6 +275,9 @@ struct FolderState {
     have_chunk_topic: gossipsub::TopicHash,
     /// Persistent store for received and locally indexed `SignedMeta` records.
     meta_store: Option<Arc<SignedMetaStorage>>,
+    /// Channel to the folder's Downloader task (§2.7).  `None` until
+    /// `P2PCmd::RegisterDownloader` is received from the bucket.
+    downloader_tx: Option<mpsc::Sender<DownloaderCmd>>,
 }
 
 impl FolderState {
@@ -277,6 +303,9 @@ struct SwarmState {
     listen_addrs: Vec<Multiaddr>,
     /// Reverse index: gossipsub TopicHash → folder_id for fast message routing.
     topic_index: HashMap<gossipsub::TopicHash, Vec<u8>>,
+    /// Maps outstanding `BlockRequest` OutboundRequestIds to `(peer_id, folder_id, ct_hash)`
+    /// so that `OutboundFailure` can forward `BlockFailed` to the correct Downloader.
+    pending_block_reqs: HashMap<request_response::OutboundRequestId, (PeerId, Vec<u8>, Vec<u8>)>,
 }
 
 // ── Entry point ───────────────────────────────────────────────────────────────
@@ -323,6 +352,7 @@ pub fn spawn_p2p(id_keys: Keypair, folders: Vec<FolderConfig>) -> P2PHandle {
                 have_meta_topic: hmt.hash(),
                 have_chunk_topic: hct.hash(),
                 meta_store: fc.meta_store,
+                downloader_tx: None,
             };
             (folder_id, state)
         })
@@ -356,6 +386,7 @@ pub fn spawn_p2p(id_keys: Keypair, folders: Vec<FolderConfig>) -> P2PHandle {
         folders: folder_map,
         listen_addrs: Vec::new(),
         topic_index,
+        pending_block_reqs: HashMap::new(),
     };
 
     let (cmd_tx, mut cmd_rx) = mpsc::channel::<P2PCmd>(64);
@@ -402,6 +433,32 @@ pub fn spawn_p2p(id_keys: Keypair, folders: Vec<FolderConfig>) -> P2PHandle {
                         Some(P2PCmd::PublishHaveChunk { folder_id, ct_hash }) => {
                             publish_have_chunk(&mut swarm, &swarm_state, &folder_id, ct_hash);
                         }
+                        Some(P2PCmd::SendBlockRequest { peer_id, folder_id, ct_hash, offset, size }) => {
+                            let req = SyncRequest {
+                                folder_id: folder_id.clone(),
+                                request: Some(sync_request::Request::BlockRequest(BlockRequest {
+                                    ct_hash: ct_hash.clone(),
+                                    offset,
+                                    size,
+                                })),
+                            };
+                            let req_id = swarm.behaviour_mut().sync.send_request(&peer_id, req);
+                            swarm_state.pending_block_reqs.insert(req_id, (peer_id, folder_id, ct_hash));
+                        }
+                        Some(P2PCmd::RegisterDownloader { folder_id, tx }) => {
+                            if let Some(fs) = swarm_state.folders.get_mut(&folder_id) {
+                                debug!(
+                                    "RegisterDownloader for folder {}",
+                                    hex::encode(&folder_id),
+                                );
+                                fs.downloader_tx = Some(tx);
+                            } else {
+                                warn!(
+                                    "RegisterDownloader: unknown folder {}",
+                                    hex::encode(&folder_id),
+                                );
+                            }
+                        }
                         None => break,
                     }
                 }
@@ -435,6 +492,9 @@ fn handle_swarm_event(
             for folder in state.folders.values_mut() {
                 folder.authenticated_peers.remove(&peer_id);
                 folder.peer_caps.remove(&peer_id);
+                if let Some(tx) = &folder.downloader_tx {
+                    let _ = tx.try_send(DownloaderCmd::PeerGone { peer_id });
+                }
             }
         }
 
@@ -715,7 +775,15 @@ fn on_gossipsub_message(
                 hex::encode(&folder_id),
                 hex::encode(&hc.ct_hash),
             );
-            // §2.7/2.8: Downloader will request this block if needed.
+            if let Some(fs) = state.folders.get(&folder_id) {
+                if let Some(tx) = &fs.downloader_tx {
+                    let _ = tx.try_send(DownloaderCmd::PeerHasChunk {
+                        folder_id,
+                        peer_id: source,
+                        ct_hash: hc.ct_hash,
+                    });
+                }
+            }
         }
         None => {
             warn!("Empty PubSubMessage from {source}");
@@ -877,7 +945,7 @@ fn handle_sync_event(
                 }
                 Some(sync_request::Request::BlockRequest(block_req)) => {
                     debug!(
-                        "BlockRequest from {peer} for folder {} ct_hash={} — §2.7/2.8 not yet handled",
+                        "BlockRequest from {peer} for folder {} ct_hash={} — §2.8 uploader not yet implemented",
                         hex::encode(&folder_id),
                         hex::encode(&block_req.ct_hash),
                     );
@@ -915,10 +983,20 @@ fn handle_sync_event(
                 }
                 Some(sync_response::Response::BlockReply(block_reply)) => {
                     debug!(
-                        "BlockReply from {peer} for folder {} ct_hash={} — §2.7 not yet handled",
+                        "BlockReply from {peer} for folder {} ct_hash={}",
                         hex::encode(&folder_id),
                         hex::encode(&block_reply.ct_hash),
                     );
+                    if let Some(fs) = state.folders.get(&folder_id) {
+                        if let Some(tx) = &fs.downloader_tx {
+                            let _ = tx.try_send(DownloaderCmd::BlockReceived {
+                                folder_id,
+                                peer_id: peer,
+                                ct_hash: block_reply.ct_hash,
+                                data: block_reply.data,
+                            });
+                        }
+                    }
                 }
                 None => {
                     warn!("Empty SyncResponse from {peer} for folder {}", hex::encode(&folder_id));
@@ -926,8 +1004,19 @@ fn handle_sync_event(
             }
         }
 
-        request_response::Event::OutboundFailure { peer, error, .. } => {
+        request_response::Event::OutboundFailure { peer, request_id, error, .. } => {
             warn!("Sync send failure to {peer}: {error}");
+            // If this was a BlockRequest, notify the Downloader so it can re-queue.
+            if let Some((fail_peer, folder_id, ct_hash)) = state.pending_block_reqs.remove(&request_id) {
+                if let Some(fs) = state.folders.get(&folder_id) {
+                    if let Some(tx) = &fs.downloader_tx {
+                        let _ = tx.try_send(DownloaderCmd::BlockFailed {
+                            peer_id: fail_peer,
+                            ct_hash,
+                        });
+                    }
+                }
+            }
         }
 
         request_response::Event::InboundFailure { peer, error, .. } => {

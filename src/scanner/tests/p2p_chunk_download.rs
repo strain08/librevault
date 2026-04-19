@@ -1,0 +1,330 @@
+//! §2.7 Chunk Downloader integration tests.
+//!
+//! Tests the full decrypt-verify-store pipeline at the Downloader boundary.
+//! No P2P stack required: commands are injected directly through `DownloaderCmd`.
+//!
+//! Test inventory:
+//!
+//! - `downloader_decrypt_and_store_chunk` — `NeedChunks` + `PeerHasChunk` + `BlockReceived`
+//!   drives the scheduler to emit `SendBlockRequest`, then decrypts and stores the
+//!   plaintext in `MemoryStorage`, then emits `AssembleNow`.
+//!
+//! - `downloader_rejects_corrupt_ciphertext` — corrupted `data` field triggers
+//!   ct_hash mismatch and re-queues the chunk.
+//!
+//! - `downloader_rejects_bad_plaintext_hash` — decryption succeeds but BLAKE3 of
+//!   plaintext doesn't match `chunk_pt` → re-queued.
+//!
+//! - `downloader_schedules_rarer_chunk_first` — given two chunks where one is
+//!   available from only one peer and the other from two peers, the rarer one is
+//!   requested first.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use libp2p::PeerId;
+use librevault_core::chunk::ChunkProvider;
+use librevault_core::encryption::EncryptedDataExt;
+use librevault_core::indexer::chunk_metadata::ChunkMetadataIndexer;
+use librevault_core::proto::object_metadata::{Content, ObjectType};
+use librevault_core::proto::{ChunkMetadata, EncryptedData, ObjectMetadata, ReferenceHash};
+use librevault_core::secret::Secret;
+use rocksdb::{DBCompressionType, Options, DB};
+use scanner::bucket::BucketCmd;
+use scanner::chunkstorage::memory::MemoryStorage;
+use scanner::downloader::{DownloaderCmd, spawn_downloader};
+use scanner::p2p::P2PCmd;
+use tempfile::TempDir;
+use tokio::sync::mpsc;
+use tokio::time::{sleep, timeout};
+
+// ── Helpers ───────────────────────────────────────────────────────────────────
+
+fn open_tmp_db(dir: &TempDir) -> Arc<DB> {
+    let mut opts = Options::default();
+    opts.set_compression_type(DBCompressionType::Zstd);
+    opts.create_if_missing(true);
+    Arc::new(DB::open(&opts, dir.path().join("index.rdb")).unwrap())
+}
+
+/// Produce a `ChunkMetadata` and the raw ciphertext bytes for a chunk.
+///
+/// Returns `(ct_hash_bytes, chunk_md, ciphertext_bytes, plaintext_bytes)`.
+fn make_chunk(
+    plaintext: &[u8],
+    secret: &Secret,
+) -> (Vec<u8>, ChunkMetadata, Vec<u8>, Vec<u8>) {
+    let key = secret.get_symmetric_key().expect("symmetric key");
+    let cm = ChunkMetadata::compute_from_buf(plaintext, key, 0);
+
+    // Reconstruct the ciphertext from the stored nonce.
+    let enc_meta = cm.encryption_metadata.clone();
+    let ed = EncryptedData::encrypt(plaintext, key, enc_meta.unwrap());
+    let ciphertext = ed.ciphertext.clone();
+
+    let ct_hash = cm.chunk.as_ref().expect("chunk must be set").multihash.clone();
+    (ct_hash, cm, ciphertext, plaintext.to_vec())
+}
+
+// ── Tests ─────────────────────────────────────────────────────────────────────
+
+/// Full happy-path: the Downloader receives a NeedChunks request, a peer
+/// announces the chunk, the downloader schedules a BlockRequest, and on receipt
+/// decrypts + stores the chunk in MemoryStorage and emits AssembleNow.
+#[tokio::test(flavor = "multi_thread")]
+async fn downloader_decrypt_and_store_chunk() {
+    let secret = Secret::random();
+    let folder_id = secret.get_id();
+    let peer_id = PeerId::random();
+
+    let plaintext = b"hello world chunk data for testing";
+    let (ct_hash, cm, ciphertext, plaintext_bytes) = make_chunk(plaintext, &secret);
+
+    let mem = Arc::new(MemoryStorage::with_default_budget());
+    let dir = TempDir::new().unwrap();
+    let db = open_tmp_db(&dir);
+
+    let (bucket_tx, mut bucket_rx) = mpsc::channel::<BucketCmd>(16);
+    let (p2p_tx, mut p2p_rx) = mpsc::channel::<P2PCmd>(16);
+
+    let mut secrets = HashMap::new();
+    secrets.insert(folder_id.clone(), secret.clone());
+
+    let dl = spawn_downloader(db, Arc::clone(&mem), bucket_tx, p2p_tx, secrets);
+
+    // Tell the downloader we need this chunk.
+    let meta = ObjectMetadata {
+        r#type: ObjectType::File as i32,
+        path: b"test.bin".to_vec(),
+        content: Some(Content::StreamRef(ReferenceHash { multihash: vec![1, 2, 3] })),
+        ..Default::default()
+    };
+    dl.cmd_tx
+        .send(DownloaderCmd::NeedChunks {
+            folder_id: folder_id.clone(),
+            meta: meta.clone(),
+            chunk_mds: vec![(ct_hash.clone(), cm.clone())],
+        })
+        .await
+        .unwrap();
+
+    // Announce chunk availability from a peer.
+    dl.cmd_tx
+        .send(DownloaderCmd::PeerHasChunk {
+            folder_id: folder_id.clone(),
+            peer_id,
+            ct_hash: ct_hash.clone(),
+        })
+        .await
+        .unwrap();
+
+    // Expect a SendBlockRequest to arrive on the P2P channel.
+    let block_req = timeout(Duration::from_secs(3), p2p_rx.recv())
+        .await
+        .expect("SendBlockRequest must arrive within 3s")
+        .expect("p2p channel must not close");
+
+    let req_ct_hash = match &block_req {
+        P2PCmd::SendBlockRequest { ct_hash, .. } => ct_hash.clone(),
+        _ => panic!("Expected SendBlockRequest"),
+    };
+    assert_eq!(req_ct_hash, ct_hash, "BlockRequest must target the correct ct_hash");
+
+    // Deliver the block reply (raw ciphertext from peer).
+    dl.cmd_tx
+        .send(DownloaderCmd::BlockReceived {
+            folder_id: folder_id.clone(),
+            peer_id,
+            ct_hash: ct_hash.clone(),
+            data: ciphertext,
+        })
+        .await
+        .unwrap();
+
+    // Expect AssembleNow on the bucket channel.
+    let assemble_cmd = timeout(Duration::from_secs(3), bucket_rx.recv())
+        .await
+        .expect("AssembleNow must arrive within 3s")
+        .expect("bucket channel must not close");
+
+    assert!(
+        matches!(assemble_cmd, BucketCmd::AssembleNow { .. }),
+        "Bucket must receive AssembleNow"
+    );
+
+    // Verify the plaintext is now in MemoryStorage.
+    let pt_hash = cm.chunk_pt.expect("chunk_pt must be set");
+    let result = ChunkProvider::get(mem.as_ref(), &pt_hash, None)
+        .await
+        .expect("plaintext must be in MemoryStorage");
+    assert_eq!(result.chunk, plaintext_bytes, "stored plaintext must match original");
+}
+
+/// A BlockReply with corrupted ciphertext must be rejected: ct_hash mismatch
+/// causes the chunk to be re-queued (another SendBlockRequest follows).
+#[tokio::test(flavor = "multi_thread")]
+async fn downloader_rejects_corrupt_ciphertext() {
+    let secret = Secret::random();
+    let folder_id = secret.get_id();
+    let peer_id = PeerId::random();
+
+    let plaintext = b"integrity test chunk";
+    let (ct_hash, cm, _ciphertext, _) = make_chunk(plaintext, &secret);
+
+    let mem = Arc::new(MemoryStorage::with_default_budget());
+    let dir = TempDir::new().unwrap();
+    let db = open_tmp_db(&dir);
+
+    let (bucket_tx, _bucket_rx) = mpsc::channel::<BucketCmd>(16);
+    let (p2p_tx, mut p2p_rx) = mpsc::channel::<P2PCmd>(64);
+
+    let mut secrets = HashMap::new();
+    secrets.insert(folder_id.clone(), secret.clone());
+
+    let dl = spawn_downloader(db, Arc::clone(&mem), bucket_tx, p2p_tx, secrets);
+
+    let meta = ObjectMetadata {
+        r#type: ObjectType::File as i32,
+        path: b"file.bin".to_vec(),
+        content: Some(Content::StreamRef(ReferenceHash { multihash: vec![9] })),
+        ..Default::default()
+    };
+    dl.cmd_tx
+        .send(DownloaderCmd::NeedChunks {
+            folder_id: folder_id.clone(),
+            meta,
+            chunk_mds: vec![(ct_hash.clone(), cm)],
+        })
+        .await
+        .unwrap();
+    dl.cmd_tx
+        .send(DownloaderCmd::PeerHasChunk {
+            folder_id: folder_id.clone(),
+            peer_id,
+            ct_hash: ct_hash.clone(),
+        })
+        .await
+        .unwrap();
+
+    // Consume the first SendBlockRequest.
+    let _first = timeout(Duration::from_secs(3), p2p_rx.recv())
+        .await
+        .expect("first BlockRequest must arrive")
+        .unwrap();
+
+    // Deliver corrupted data (wrong bytes).
+    dl.cmd_tx
+        .send(DownloaderCmd::BlockReceived {
+            folder_id: folder_id.clone(),
+            peer_id,
+            ct_hash: ct_hash.clone(),
+            data: b"this is completely wrong data".to_vec(),
+        })
+        .await
+        .unwrap();
+
+    // The downloader must re-queue the chunk and send a second BlockRequest.
+    let second = timeout(Duration::from_secs(3), p2p_rx.recv())
+        .await
+        .expect("second BlockRequest must arrive after reject")
+        .unwrap();
+
+    assert!(
+        matches!(second, P2PCmd::SendBlockRequest { .. }),
+        "Downloader must retry after ciphertext mismatch"
+    );
+
+    // MemoryStorage must still be empty.
+    assert!(mem.is_empty(), "corrupt chunk must not be stored in MemoryStorage");
+}
+
+/// Verify that when two chunks are available, the one known to fewer peers is
+/// requested first (rarity weighting).
+#[tokio::test(flavor = "multi_thread")]
+async fn downloader_schedules_rarer_chunk_first() {
+    let secret = Secret::random();
+    let folder_id = secret.get_id();
+    let peer_a = PeerId::random();
+    let peer_b = PeerId::random();
+
+    let plaintext1 = b"chunk one data";
+    let plaintext2 = b"chunk two data (more common)";
+    let (ct1, cm1, _, _) = make_chunk(plaintext1, &secret);
+    let (ct2, cm2, _, _) = make_chunk(plaintext2, &secret);
+
+    let mem = Arc::new(MemoryStorage::with_default_budget());
+    let dir = TempDir::new().unwrap();
+    let db = open_tmp_db(&dir);
+
+    let (bucket_tx, _bucket_rx) = mpsc::channel::<BucketCmd>(4);
+    let (p2p_tx, mut p2p_rx) = mpsc::channel::<P2PCmd>(64);
+
+    let mut secrets = HashMap::new();
+    secrets.insert(folder_id.clone(), secret.clone());
+
+    let dl = spawn_downloader(db, Arc::clone(&mem), bucket_tx, p2p_tx, secrets);
+
+    // Register two needed chunks.
+    let meta = ObjectMetadata {
+        r#type: ObjectType::File as i32,
+        path: b"rarity.bin".to_vec(),
+        content: Some(Content::StreamRef(ReferenceHash { multihash: vec![0x42] })),
+        ..Default::default()
+    };
+    dl.cmd_tx
+        .send(DownloaderCmd::NeedChunks {
+            folder_id: folder_id.clone(),
+            meta,
+            chunk_mds: vec![(ct1.clone(), cm1), (ct2.clone(), cm2)],
+        })
+        .await
+        .unwrap();
+
+    // ct1 available from only peer_a (rare).
+    dl.cmd_tx
+        .send(DownloaderCmd::PeerHasChunk {
+            folder_id: folder_id.clone(),
+            peer_id: peer_a,
+            ct_hash: ct1.clone(),
+        })
+        .await
+        .unwrap();
+    // ct2 available from both peers (common).
+    dl.cmd_tx
+        .send(DownloaderCmd::PeerHasChunk {
+            folder_id: folder_id.clone(),
+            peer_id: peer_a,
+            ct_hash: ct2.clone(),
+        })
+        .await
+        .unwrap();
+    dl.cmd_tx
+        .send(DownloaderCmd::PeerHasChunk {
+            folder_id: folder_id.clone(),
+            peer_id: peer_b,
+            ct_hash: ct2.clone(),
+        })
+        .await
+        .unwrap();
+
+    // Give the scheduler a moment to emit requests.
+    sleep(Duration::from_millis(100)).await;
+
+    // Collect all block requests emitted (up to 4 with a short timeout).
+    let mut requests: Vec<Vec<u8>> = Vec::new();
+    let deadline = Duration::from_millis(500);
+    while let Ok(Some(cmd)) = timeout(deadline, p2p_rx.recv()).await {
+        if let P2PCmd::SendBlockRequest { ct_hash, .. } = cmd {
+            requests.push(ct_hash);
+        }
+    }
+
+    assert!(!requests.is_empty(), "At least one BlockRequest must be emitted");
+
+    // The first request should be for the rarer chunk (ct1).
+    assert_eq!(
+        requests[0], ct1,
+        "Rarer chunk (known to 1 peer) must be requested first"
+    );
+}

@@ -27,7 +27,7 @@ async fn test_ignore_integration() {
         indexer_preset: IndexerPreset::Speed,
     };
     
-    let handle = spawn_bucket(root.clone(), config).await;
+    let handle = spawn_bucket(root.clone(), config, None, None).await;
     
     // 2. Trigger ReindexAll
     handle.reindex_all().await;

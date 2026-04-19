@@ -32,9 +32,14 @@ use tracing::info;
 
 use crate::archive::{ArchivePolicy, Archiver};
 use crate::assembler::Assembler;
+use crate::chunkstorage::chain::ChainStorage;
 use crate::chunkstorage::materialized::MaterializedFolder;
+use crate::chunkstorage::memory::{DEFAULT_MAX_BYTES, MemoryStorage};
 use crate::chunkstorage::open::OpenStorage;
+use crate::chunkstorage::ChunkProvider;
 use crate::conflict::{ConflictDetector, ConflictOutcome, Resolver, conflict_copy_path};
+use crate::downloader::{DownloaderCmd, DownloaderHandle, spawn_downloader};
+use crate::p2p::P2PCmd;
 use crate::indexer::preset::IndexerPreset;
 use crate::datastream_storage::DataStreamStorage;
 use crate::directory_watcher::{
@@ -84,6 +89,9 @@ pub enum BucketCmd {
         /// First 7 hex chars of the remote peer's libp2p `PeerId`.
         remote_short_peer_id: String,
     },
+    /// Triggered by the Downloader when all chunks for a file have been fetched
+    /// and decrypted into `MemoryStorage` — assembles the file now (§2.7).
+    AssembleNow { meta: ObjectMetadata },
 }
 
 /// Public handle to a running bucket task.
@@ -133,6 +141,12 @@ struct BucketState {
     watcher_rx: mpsc::Receiver<WatcherChange>,
     /// Reference hash of the most recently produced snapshot.
     last_snapshot_ref: Option<ReferenceHash>,
+    /// Downloader task for this folder (§2.7).
+    downloader: Option<DownloaderHandle>,
+    /// The folder's secret for chunk decryption (§2.7).
+    secret: Option<librevault_core::secret::Secret>,
+    /// The folder identifier (§2.7).
+    folder_id: Option<Vec<u8>>,
 }
 
 /// Initialize all per-bucket stores and spawn the bucket task.
@@ -145,6 +159,8 @@ struct BucketState {
 pub async fn spawn_bucket(
     root: PathBuf,
     config: BucketConfig,
+    p2p_cmd_tx: Option<mpsc::Sender<P2PCmd>>,
+    secret: Option<librevault_core::secret::Secret>,
 ) -> BucketHandle {
     let pool = Arc::new(IndexerPool::new(config.indexer_preset));
 
@@ -188,10 +204,15 @@ pub async fn spawn_bucket(
     let ignorer = ignore::Ignorer::new(&root);
 
     let open_storage = Arc::new(OpenStorage::new(ms.clone(), dss.clone()));
+    let memory_storage = Arc::new(MemoryStorage::new(DEFAULT_MAX_BYTES));
+    let chain_storage = Arc::new(ChainStorage::new(vec![
+        Arc::clone(&memory_storage) as Arc<dyn ChunkProvider>,
+        Arc::clone(&open_storage) as Arc<dyn ChunkProvider>,
+    ]));
     let assembler = Arc::new(Assembler::new(
         root.clone(),
         archiver.clone(),
-        open_storage,
+        chain_storage,
         dss.clone(),
         ms.clone(),
     ));
@@ -204,6 +225,29 @@ pub async fn spawn_bucket(
     let indexer = spawn_bucket_indexer(pool, ms.clone(), dss.clone(), event_tx);
 
     let (cmd_tx, cmd_rx) = mpsc::channel::<BucketCmd>(64);
+
+    // Spawn the Downloader if P2P and a folder secret are available (§2.7).
+    let folder_id = secret.as_ref().map(|s| s.get_id());
+    let downloader = match (p2p_cmd_tx, secret.as_ref(), folder_id.as_ref()) {
+        (Some(p2p_tx), Some(sec), Some(fid)) => {
+            let mut secrets = std::collections::HashMap::new();
+            secrets.insert(fid.clone(), sec.clone());
+            let dl = spawn_downloader(
+                db.clone(),
+                memory_storage.clone(),
+                cmd_tx.clone(),
+                p2p_tx.clone(),
+                secrets,
+            );
+            // Register the downloader's channel with the P2P layer.
+            let _ = p2p_tx.try_send(P2PCmd::RegisterDownloader {
+                folder_id: fid.clone(),
+                tx: dl.cmd_tx.clone(),
+            });
+            Some(dl)
+        }
+        _ => None,
+    };
 
     let state = BucketState {
         archiver,
@@ -220,6 +264,9 @@ pub async fn spawn_bucket(
         _watcher: watcher,
         watcher_rx,
         last_snapshot_ref: None,
+        downloader,
+        secret,
+        folder_id,
     };
 
     tokio::spawn(run_bucket(cmd_rx, event_rx, state));
@@ -273,6 +320,11 @@ async fn run_bucket(
                             &remote_device_name,
                             &remote_short_peer_id,
                         ).await;
+                    }
+                    BucketCmd::AssembleNow { meta } => {
+                        if let Err(e) = state.assembler.assemble(&meta).await {
+                            tracing::warn!("AssembleNow failed: {e}");
+                        }
                     }
                 }
             }
@@ -430,6 +482,70 @@ async fn mtime_unchanged(path: &PathBuf, root: &PathBuf, path_index: &PathIndex)
     }
 }
 
+/// Assemble `meta` directly if all its chunks are already available locally, or
+/// send it to the Downloader if any chunks still need to be fetched (§2.7).
+///
+/// For non-chunked files (empty, inline, directory) assembly is always immediate.
+async fn request_or_assemble(state: &BucketState, meta: ObjectMetadata) {
+    use librevault_core::proto::object_metadata::Content;
+    use crate::rdb::RocksDBObjectCRUD;
+
+    match &meta.content {
+        Some(Content::StreamRef(stream_ref)) => {
+            // Chunked file — resolve chunk metadata and decide where to route.
+            if let Some(dl) = &state.downloader {
+                let ds: librevault_core::proto::DataStream = match state.dss.get_entity(stream_ref) {
+                    Some(d) => d,
+                    None => {
+                        // DataStream not yet in our store — assemble will fail, but
+                        // try anyway (it will produce a clear error).
+                        if let Err(e) = state.assembler.assemble(&meta).await {
+                            tracing::warn!("request_or_assemble: assemble failed: {e}");
+                        }
+                        return;
+                    }
+                };
+                let chunk_md_pairs: Vec<(Vec<u8>, librevault_core::proto::ChunkMetadata)> = ds
+                    .chunk_md
+                    .iter()
+                    .filter_map(|refh| {
+                        state.dss.get_chunk_md(refh).and_then(|cm| {
+                            let ct_hash = cm.chunk.as_ref().map(|c| c.multihash.clone())?;
+                            Some((ct_hash, cm))
+                        })
+                    })
+                    .collect();
+
+                if chunk_md_pairs.is_empty() {
+                    // No chunks (empty stream?) — assemble directly.
+                    if let Err(e) = state.assembler.assemble(&meta).await {
+                        tracing::warn!("request_or_assemble: assemble (empty stream) failed: {e}");
+                    }
+                    return;
+                }
+
+                let folder_id = state.folder_id.clone().unwrap_or_default();
+                let _ = dl.cmd_tx.try_send(DownloaderCmd::NeedChunks {
+                    folder_id,
+                    meta,
+                    chunk_mds: chunk_md_pairs,
+                });
+            } else {
+                // No downloader — try direct assembly (chunks must already be local).
+                if let Err(e) = state.assembler.assemble(&meta).await {
+                    tracing::warn!("request_or_assemble: assemble failed (no downloader): {e}");
+                }
+            }
+        }
+        _ => {
+            // Empty, inline, or directory — no chunk download needed.
+            if let Err(e) = state.assembler.assemble(&meta).await {
+                tracing::warn!("request_or_assemble: assemble failed: {e}");
+            }
+        }
+    }
+}
+
 /// Apply a remote `ObjectMetadata` to disk after conflict detection (§2.6).
 ///
 /// Identical / LocalAhead → skip.  NewPath / NoConflict → assemble directly.
@@ -456,10 +572,8 @@ async fn apply_remote_meta(
             );
         }
         ConflictOutcome::NewPath | ConflictOutcome::NoConflict => {
-            // Safe to apply the remote version directly.
-            if let Err(e) = state.assembler.assemble(&remote_meta).await {
-                tracing::warn!("apply_remote_meta: assemble failed: {e}");
-            }
+            // Safe to apply the remote version directly (or queue for download).
+            request_or_assemble(state, remote_meta).await;
         }
         ConflictOutcome::Conflict { local_meta, remote_meta: remote } => {
             use librevault_core::indexer::reference::ReferenceMaker;
@@ -498,18 +612,12 @@ async fn apply_remote_meta(
                 if let Err(e) = state.assembler.write_conflict_copy(&abs_path, &copy_path).await {
                     tracing::warn!("apply_remote_meta: write conflict copy failed: {e}");
                 }
-                if let Err(e) = state.assembler.assemble(&resolution.winner).await {
-                    tracing::warn!("apply_remote_meta: assemble remote winner failed: {e}");
-                }
+                request_or_assemble(state, resolution.winner).await;
             } else {
-                // Remote version is the loser — its conflict copy requires chunk
-                // download (Phase 2.7).  Assemble the local winner.
-                tracing::info!(
-                    "apply_remote_meta: local wins; remote conflict copy deferred to Phase 2.7 \
-                     (path {})",
-                    hex::encode(&resolution.loser.path),
-                );
+                // Remote version is the loser — its conflict copy requires chunk download.
+                // Queue it for download; assemble the local winner directly.
                 let _ = (remote_device_name, remote_short_peer_id);
+                request_or_assemble(state, resolution.loser).await;
                 if let Err(e) = state.assembler.assemble(&resolution.winner).await {
                     tracing::warn!("apply_remote_meta: assemble local winner failed: {e}");
                 }

@@ -16,6 +16,7 @@ pub use librevault_core::chunk::{
     ChunkLocationHint, ChunkProvider, ChunkSink, ChunkStorageError, QueryResult,
 };
 
+pub mod chain;
 pub mod materialized;
 pub mod memory;
 pub mod open;
