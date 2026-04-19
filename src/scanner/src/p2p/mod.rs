@@ -54,9 +54,10 @@ use libp2p::{
 use prost::Message as ProstMessage;
 use librevault_core::indexer::reference::ReferenceExt;
 use librevault_core::proto::{
-    BlockReply, BlockRequest, EncryptedData, FolderHandshake, HaveChunk,
-    HaveMeta, MetaReply, MetaRequest, ObjectMetadata, PathRevision, PubSubMessage, ReferenceHash,
-    SyncRequest, SyncResponse, pub_sub_message, sync_request, sync_response,
+    BlockReply, BlockRequest, ChokeSignal, EncryptedData, FolderHandshake, HaveChunk,
+    HaveMeta, InterestedSignal, MetaReply, MetaRequest, NotInterestedSignal, ObjectMetadata,
+    PathRevision, PubSubMessage, ReferenceHash, SyncRequest, SyncResponse, UnchokeSignal,
+    pub_sub_message, sync_request, sync_response,
 };
 
 use crate::chunkstorage::ChunkProvider;
@@ -169,6 +170,12 @@ pub enum P2PCmd {
         channel: request_response::ResponseChannel<SyncResponse>,
         response: SyncResponse,
     },
+    /// Send a `ChokeSignal` to `peer_id` for `folder_id` (§2.9).
+    ChokePeer { folder_id: Vec<u8>, peer_id: PeerId },
+    /// Send an `UnchokeSignal` to `peer_id` for `folder_id` (§2.9).
+    UnchokePeer { folder_id: Vec<u8>, peer_id: PeerId },
+    /// Send an `InterestedSignal` or `NotInterestedSignal` to `peer_id` (§2.9).
+    SetInterested { folder_id: Vec<u8>, peer_id: PeerId, interested: bool },
 }
 
 // ── Handle ────────────────────────────────────────────────────────────────────
@@ -229,6 +236,21 @@ impl P2PHandle {
     pub fn cmd_tx(&self) -> mpsc::Sender<P2PCmd> {
         self.cmd_tx.clone()
     }
+
+    /// Send a `ChokeSignal` to `peer_id` for `folder_id` (§2.9).
+    pub async fn choke_peer(&self, folder_id: Vec<u8>, peer_id: PeerId) {
+        let _ = self.cmd_tx.send(P2PCmd::ChokePeer { folder_id, peer_id }).await;
+    }
+
+    /// Send an `UnchokeSignal` to `peer_id` for `folder_id` (§2.9).
+    pub async fn unchoke_peer(&self, folder_id: Vec<u8>, peer_id: PeerId) {
+        let _ = self.cmd_tx.send(P2PCmd::UnchokePeer { folder_id, peer_id }).await;
+    }
+
+    /// Send an `InterestedSignal` or `NotInterestedSignal` to `peer_id` (§2.9).
+    pub async fn set_interested(&self, folder_id: Vec<u8>, peer_id: PeerId, interested: bool) {
+        let _ = self.cmd_tx.send(P2PCmd::SetInterested { folder_id, peer_id, interested }).await;
+    }
 }
 
 // ── Swarm behaviour ───────────────────────────────────────────────────────────
@@ -287,6 +309,34 @@ impl NodeBehaviour {
 
 // ── Per-folder state ──────────────────────────────────────────────────────────
 
+/// Per-peer choke/interest state for a single folder (§2.9).
+///
+/// Default: not choking (willing to serve), interested (want data).
+/// `peer_choking` starts false — we assume peers are willing to serve until
+/// they send an explicit `ChokeSignal`.
+#[derive(Clone, Copy)]
+struct PeerChokeState {
+    /// We are blocking uploads to this peer.
+    am_choking: bool,
+    /// We want chunks from this peer.
+    am_interested: bool,
+    /// This peer is blocking uploads to us.
+    peer_choking: bool,
+    /// This peer wants chunks from us.
+    peer_interested: bool,
+}
+
+impl Default for PeerChokeState {
+    fn default() -> Self {
+        Self {
+            am_choking: false,
+            am_interested: true,
+            peer_choking: false,
+            peer_interested: false,
+        }
+    }
+}
+
 struct FolderState {
     secret: Secret,
     folder_id: Vec<u8>,
@@ -306,6 +356,8 @@ struct FolderState {
     /// Channel to the folder's Downloader task (§2.7).  `None` until
     /// `P2PCmd::RegisterDownloader` is received from the bucket.
     downloader_tx: Option<mpsc::Sender<DownloaderCmd>>,
+    /// Per-peer choke/interest state (§2.9).
+    peer_choke: HashMap<PeerId, PeerChokeState>,
 }
 
 impl FolderState {
@@ -383,6 +435,7 @@ pub fn spawn_p2p(id_keys: Keypair, folders: Vec<FolderConfig>) -> P2PHandle {
                 dss: fc.dss,
                 chunk_store: fc.chunk_store,
                 downloader_tx: None,
+                peer_choke: HashMap::new(),
             };
             (folder_id, state)
         })
@@ -411,7 +464,7 @@ pub fn spawn_p2p(id_keys: Keypair, folders: Vec<FolderConfig>) -> P2PHandle {
         })
         .collect();
 
-    let mut swarm_state = SwarmState {
+    let swarm_state = SwarmState {
         local_peer_id,
         folders: folder_map,
         listen_addrs: Vec::new(),
@@ -473,17 +526,42 @@ pub fn spawn_p2p(id_keys: Keypair, folders: Vec<FolderConfig>) -> P2PHandle {
                             publish_have_chunk(&mut swarm, &state_guard, &folder_id, ct_hash);
                         }
                         Some(P2PCmd::SendBlockRequest { peer_id, folder_id, ct_hash, offset, size }) => {
-                            let req = SyncRequest {
-                                folder_id: folder_id.clone(),
-                                request: Some(sync_request::Request::BlockRequest(BlockRequest {
-                                    ct_hash: ct_hash.clone(),
-                                    offset,
-                                    size,
-                                })),
-                            };
-                            let req_id = swarm.behaviour_mut().sync.send_request(&peer_id, req);
                             let mut state_guard = state_for_task.lock().await;
-                            state_guard.pending_block_reqs.insert(req_id, (peer_id, folder_id, ct_hash));
+                            // §2.9: do not send block requests to a peer that is choking us.
+                            let peer_choking = state_guard
+                                .folders
+                                .get(&folder_id)
+                                .and_then(|fs| fs.peer_choke.get(&peer_id))
+                                .map(|s| s.peer_choking)
+                                .unwrap_or(false);
+                            if peer_choking {
+                                debug!(
+                                    "SendBlockRequest: peer {} is choking us for folder {} — dropping ct_hash {}",
+                                    peer_id,
+                                    hex::encode(&folder_id),
+                                    hex::encode(&ct_hash),
+                                );
+                                // Notify Downloader so it can re-queue.
+                                if let Some(fs) = state_guard.folders.get(&folder_id) {
+                                    if let Some(tx) = &fs.downloader_tx {
+                                        let _ = tx.try_send(DownloaderCmd::BlockFailed {
+                                            peer_id,
+                                            ct_hash,
+                                        });
+                                    }
+                                }
+                            } else {
+                                let req = SyncRequest {
+                                    folder_id: folder_id.clone(),
+                                    request: Some(sync_request::Request::BlockRequest(BlockRequest {
+                                        ct_hash: ct_hash.clone(),
+                                        offset,
+                                        size,
+                                    })),
+                                };
+                                let req_id = swarm.behaviour_mut().sync.send_request(&peer_id, req);
+                                state_guard.pending_block_reqs.insert(req_id, (peer_id, folder_id, ct_hash));
+                            }
                         }
                         Some(P2PCmd::RegisterDownloader { folder_id, tx }) => {
                             let mut state_guard = state_for_task.lock().await;
@@ -518,6 +596,18 @@ pub fn spawn_p2p(id_keys: Keypair, folders: Vec<FolderConfig>) -> P2PHandle {
                         }
                         Some(P2PCmd::SendSyncResponse { channel, response }) => {
                             let _ = swarm.behaviour_mut().sync.send_response(channel, response);
+                        }
+                        Some(P2PCmd::ChokePeer { folder_id, peer_id }) => {
+                            let mut sg = state_for_task.lock().await;
+                            send_choke_signal(&mut swarm, &mut sg, &folder_id, &peer_id, true);
+                        }
+                        Some(P2PCmd::UnchokePeer { folder_id, peer_id }) => {
+                            let mut sg = state_for_task.lock().await;
+                            send_choke_signal(&mut swarm, &mut sg, &folder_id, &peer_id, false);
+                        }
+                        Some(P2PCmd::SetInterested { folder_id, peer_id, interested }) => {
+                            let mut sg = state_for_task.lock().await;
+                            send_interest_signal(&mut swarm, &mut sg, &folder_id, &peer_id, interested);
                         }
                         None => break,
                     }
@@ -554,6 +644,7 @@ fn handle_swarm_event(
             for folder in state.folders.values_mut() {
                 folder.authenticated_peers.remove(&peer_id);
                 folder.peer_caps.remove(&peer_id);
+                folder.peer_choke.remove(&peer_id);
                 if let Some(tx) = &folder.downloader_tx {
                     let _ = tx.try_send(DownloaderCmd::PeerGone { peer_id });
                 }
@@ -713,6 +804,7 @@ fn on_handshake_request(
 
     folder.peer_caps.insert(peer, request.capabilities);
     folder.authenticated_peers.insert(peer);
+    folder.peer_choke.entry(peer).or_default();
     info!(
         "Peer {peer} admitted to folder {} (responder) caps={:#x}",
         hex::encode(&request.folder_id),
@@ -749,6 +841,7 @@ fn on_handshake_response(state: &mut SwarmState, peer: PeerId, response: FolderH
 
     folder.peer_caps.insert(peer, response.capabilities);
     folder.authenticated_peers.insert(peer);
+    folder.peer_choke.entry(peer).or_default();
     info!(
         "Peer {peer} admitted to folder {} (initiator) caps={:#x}",
         hex::encode(&response.folder_id),
@@ -1011,6 +1104,26 @@ fn handle_sync_event(
                     let cmd_tx = cmd_tx.clone();
                     tokio::spawn(on_block_request(state_arc, peer, folder_id, block_req, channel, cmd_tx));
                 }
+                Some(sync_request::Request::Choke(_)) => {
+                    let ack = SyncResponse { folder_id: folder_id.clone(), response: None };
+                    let _ = swarm.behaviour_mut().sync.send_response(channel, ack);
+                    on_choke_signal(state, peer, &folder_id, true);
+                }
+                Some(sync_request::Request::Unchoke(_)) => {
+                    let ack = SyncResponse { folder_id: folder_id.clone(), response: None };
+                    let _ = swarm.behaviour_mut().sync.send_response(channel, ack);
+                    on_choke_signal(state, peer, &folder_id, false);
+                }
+                Some(sync_request::Request::Interested(_)) => {
+                    let ack = SyncResponse { folder_id: folder_id.clone(), response: None };
+                    let _ = swarm.behaviour_mut().sync.send_response(channel, ack);
+                    on_interest_signal(state, peer, &folder_id, true);
+                }
+                Some(sync_request::Request::NotInterested(_)) => {
+                    let ack = SyncResponse { folder_id: folder_id.clone(), response: None };
+                    let _ = swarm.behaviour_mut().sync.send_response(channel, ack);
+                    on_interest_signal(state, peer, &folder_id, false);
+                }
                 None => {
                     warn!("Empty SyncRequest from {peer} for folder {}", hex::encode(&folder_id));
                 }
@@ -1112,6 +1225,16 @@ async fn on_block_request(
         if !folder.authenticated_peers.contains(&peer) {
             warn!(
                 "BlockRequest from unauthenticated peer {} for folder {} — dropping",
+                peer,
+                hex::encode(&folder_id),
+            );
+            return;
+        }
+
+        // §2.9: do not serve a peer we are choking.
+        if folder.peer_choke.get(&peer).map(|s| s.am_choking).unwrap_or(false) {
+            debug!(
+                "on_block_request: we are choking peer {} for folder {} — dropping BlockRequest",
                 peer,
                 hex::encode(&folder_id),
             );
@@ -1247,6 +1370,154 @@ fn on_meta_request(
             hex::encode(folder_id), rev
         );
     }
+}
+
+// ── Choke / unchoke / interest (§2.9) ────────────────────────────────────────
+
+/// Send a `ChokeSignal` (choke=true) or `UnchokeSignal` (choke=false) to `peer_id`.
+///
+/// Updates `am_choking` state and sends the wire signal only on a state change.
+fn send_choke_signal(
+    swarm: &mut libp2p::Swarm<NodeBehaviour>,
+    state: &mut SwarmState,
+    folder_id: &[u8],
+    peer_id: &PeerId,
+    choke: bool,
+) {
+    let folder = match state.folders.get_mut(folder_id) {
+        Some(f) => f,
+        None => return,
+    };
+    if !folder.authenticated_peers.contains(peer_id) {
+        return;
+    }
+    let entry = folder.peer_choke.entry(*peer_id).or_default();
+    if entry.am_choking == choke {
+        return; // No state change — suppress duplicate signal.
+    }
+    entry.am_choking = choke;
+
+    let req = SyncRequest {
+        folder_id: folder_id.to_vec(),
+        request: Some(if choke {
+            sync_request::Request::Choke(ChokeSignal {})
+        } else {
+            sync_request::Request::Unchoke(UnchokeSignal {})
+        }),
+    };
+    swarm.behaviour_mut().sync.send_request(peer_id, req);
+    debug!(
+        "Sent {} to peer {} for folder {}",
+        if choke { "ChokeSignal" } else { "UnchokeSignal" },
+        peer_id,
+        hex::encode(folder_id),
+    );
+}
+
+/// Send an `InterestedSignal` or `NotInterestedSignal` to `peer_id`.
+///
+/// Updates `am_interested` state and sends the wire signal only on a state change.
+fn send_interest_signal(
+    swarm: &mut libp2p::Swarm<NodeBehaviour>,
+    state: &mut SwarmState,
+    folder_id: &[u8],
+    peer_id: &PeerId,
+    interested: bool,
+) {
+    let folder = match state.folders.get_mut(folder_id) {
+        Some(f) => f,
+        None => return,
+    };
+    if !folder.authenticated_peers.contains(peer_id) {
+        return;
+    }
+    let entry = folder.peer_choke.entry(*peer_id).or_default();
+    if entry.am_interested == interested {
+        return; // No state change — suppress duplicate signal.
+    }
+    entry.am_interested = interested;
+
+    let req = SyncRequest {
+        folder_id: folder_id.to_vec(),
+        request: Some(if interested {
+            sync_request::Request::Interested(InterestedSignal {})
+        } else {
+            sync_request::Request::NotInterested(NotInterestedSignal {})
+        }),
+    };
+    swarm.behaviour_mut().sync.send_request(peer_id, req);
+    debug!(
+        "Sent {} to peer {} for folder {}",
+        if interested { "InterestedSignal" } else { "NotInterestedSignal" },
+        peer_id,
+        hex::encode(folder_id),
+    );
+}
+
+/// Handle an incoming `ChokeSignal` or `UnchokeSignal` from `peer`.
+///
+/// Updates `peer_choking` state and notifies the Downloader so it can
+/// cancel in-flight requests (choke) or re-schedule requests (unchoke).
+/// The caller is responsible for sending the empty `SyncResponse` ACK.
+fn on_choke_signal(
+    state: &mut SwarmState,
+    peer: PeerId,
+    folder_id: &[u8],
+    choking: bool,
+) {
+    let folder = match state.folders.get_mut(folder_id) {
+        Some(f) => f,
+        None => return,
+    };
+    if !folder.authenticated_peers.contains(&peer) {
+        return;
+    }
+
+    let entry = folder.peer_choke.entry(peer).or_default();
+    if entry.peer_choking == choking {
+        return; // Duplicate — ignore.
+    }
+    entry.peer_choking = choking;
+
+    let downloader_tx = folder.downloader_tx.clone();
+    if let Some(tx) = downloader_tx {
+        let cmd = if choking {
+            debug!("Peer {} choked us for folder {}", peer, hex::encode(folder_id));
+            DownloaderCmd::PeerChoked { peer_id: peer }
+        } else {
+            debug!("Peer {} unchoked us for folder {}", peer, hex::encode(folder_id));
+            DownloaderCmd::PeerUnchoked { peer_id: peer }
+        };
+        let _ = tx.try_send(cmd);
+    }
+}
+
+/// Handle an incoming `InterestedSignal` or `NotInterestedSignal` from `peer`.
+///
+/// Updates `peer_interested` state.  Future choke-decision logic can use this
+/// to decide whether to unchoke the peer.
+/// The caller is responsible for sending the empty `SyncResponse` ACK.
+fn on_interest_signal(
+    state: &mut SwarmState,
+    peer: PeerId,
+    folder_id: &[u8],
+    interested: bool,
+) {
+    let folder = match state.folders.get_mut(folder_id) {
+        Some(f) => f,
+        None => return,
+    };
+    if !folder.authenticated_peers.contains(&peer) {
+        return;
+    }
+    let entry = folder.peer_choke.entry(peer).or_default();
+    entry.peer_interested = interested;
+    debug!(
+        "Peer {} is {} in folder {}",
+        peer,
+        if interested { "interested" } else { "not interested" },
+        hex::encode(folder_id),
+    );
 }
 
 /// Process an incoming `MetaReply`: verify signature and store (§2.5, Rule 3).

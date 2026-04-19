@@ -87,6 +87,10 @@ pub enum DownloaderCmd {
     },
     /// Peer has disconnected — remove from availability maps.
     PeerGone { peer_id: PeerId },
+    /// Peer sent a Choke signal — cancel in-flight requests to that peer (§2.9).
+    PeerChoked { peer_id: PeerId },
+    /// Peer sent an Unchoke signal — can request from that peer again (§2.9).
+    PeerUnchoked { peer_id: PeerId },
 }
 
 /// Public handle to the Downloader task.
@@ -116,6 +120,7 @@ pub fn spawn_downloader(
         peer_availability: HashMap::new(),
         chunk_peer_count: HashMap::new(),
         in_flight: HashMap::new(),
+        choked_peers: HashSet::new(),
         file_progress: HashMap::new(),
         ct_to_chunk_md: HashMap::new(),
         ct_to_folder_id: HashMap::new(),
@@ -156,6 +161,7 @@ struct DownloaderState {
     peer_availability: HashMap<PeerId, HashSet<Vec<u8>>>, // peer → set of ct_hashes it has
     chunk_peer_count: HashMap<Vec<u8>, usize>,            // ct_hash → # peers that have it
     in_flight: HashMap<(PeerId, Vec<u8>), Instant>,       // (peer, ct_hash) → sent_at
+    choked_peers: HashSet<PeerId>,                        // peers that are currently choking us (§2.9)
     file_progress: HashMap<FileKey, FileProgress>,        // per-file completion tracking
     ct_to_chunk_md: HashMap<Vec<u8>, ChunkMetadata>,      // ct_hash → ChunkMetadata (for decrypt)
     ct_to_folder_id: HashMap<Vec<u8>, Vec<u8>>,           // ct_hash → folder_id
@@ -193,6 +199,12 @@ async fn run_downloader(mut cmd_rx: mpsc::Receiver<DownloaderCmd>, mut state: Do
                     }
                     DownloaderCmd::PeerGone { peer_id } => {
                         state.on_peer_gone(peer_id);
+                    }
+                    DownloaderCmd::PeerChoked { peer_id } => {
+                        state.on_peer_choked(peer_id);
+                    }
+                    DownloaderCmd::PeerUnchoked { peer_id } => {
+                        state.on_peer_unchoked(peer_id);
                     }
                 }
             }
@@ -404,6 +416,8 @@ impl DownloaderState {
     }
 
     fn on_peer_gone(&mut self, peer_id: PeerId) {
+        self.choked_peers.remove(&peer_id);
+
         // Remove peer from all availability tracking.
         if let Some(chunks) = self.peer_availability.remove(&peer_id) {
             for ct_hash in &chunks {
@@ -425,6 +439,32 @@ impl DownloaderState {
             self.needed_chunks.insert(ct_hash, DownloadState::Needed);
         }
 
+        self.schedule_next();
+    }
+
+    fn on_peer_choked(&mut self, peer_id: PeerId) {
+        debug!("Downloader: peer {} choked us — re-queuing in-flight", peer_id);
+        self.choked_peers.insert(peer_id.clone());
+
+        // Move all in-flight requests to this peer back to Needed so they are
+        // re-requested from a different peer on the next schedule pass.
+        let to_requeue: Vec<Vec<u8>> = self
+            .in_flight
+            .keys()
+            .filter(|(p, _)| p == &peer_id)
+            .map(|(_, ct)| ct.clone())
+            .collect();
+        for ct_hash in to_requeue {
+            self.in_flight.remove(&(peer_id.clone(), ct_hash.clone()));
+            self.needed_chunks.insert(ct_hash, DownloadState::Needed);
+        }
+
+        self.schedule_next();
+    }
+
+    fn on_peer_unchoked(&mut self, peer_id: PeerId) {
+        debug!("Downloader: peer {} unchoked us — resuming requests", peer_id);
+        self.choked_peers.remove(&peer_id);
         self.schedule_next();
     }
 
@@ -491,6 +531,9 @@ impl DownloaderState {
             let bonus = completion_bonus.get(ct_hash).copied().unwrap_or(0);
 
             for (peer, peer_chunks) in &self.peer_availability {
+                if self.choked_peers.contains(peer) {
+                    continue; // Peer is choking us — cannot request (§2.9).
+                }
                 if !peer_chunks.contains(ct_hash) {
                     continue;
                 }

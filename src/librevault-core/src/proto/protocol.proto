@@ -57,14 +57,32 @@ message BlockReply {
   bytes  data    = 3;
 }
 
+// Choke/unchoke/interest signals (§2.9).
+// Sent as a SyncRequest; the receiver replies with an empty SyncResponse
+// (folder_id only, no response variant set) as an acknowledgement.
+//
+// State machine per peer:
+//   am_choking      — we are blocking this peer's block requests (initial: false)
+//   am_interested   — we want chunks from this peer (initial: true)
+//   peer_choking    — this peer is blocking our block requests (initial: false)
+//   peer_interested — this peer wants chunks from us (initial: false)
+message ChokeSignal {}
+message UnchokeSignal {}
+message InterestedSignal {}
+message NotInterestedSignal {}
+
 // Outer envelope for the /librevault/sync/1.0.0 request_response protocol.
 // folder_id identifies which folder this exchange concerns so the responder
 // can route to the right storage and verify peer auth.
 message SyncRequest {
   bytes folder_id = 1;
   oneof request {
-    MetaRequest  meta_request  = 2;
-    BlockRequest block_request = 3;
+    MetaRequest        meta_request  = 2;
+    BlockRequest       block_request = 3;
+    ChokeSignal        choke         = 4;
+    UnchokeSignal      unchoke       = 5;
+    InterestedSignal   interested    = 6;
+    NotInterestedSignal not_interested = 7;
   }
 }
 
