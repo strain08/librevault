@@ -748,6 +748,80 @@ mod tests {
         );
     }
 
+    // ── write_conflict_copy ───────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn write_conflict_copy_copies_file_atomically() {
+        let db_dir = TempDir::new().unwrap();
+        let target = TempDir::new().unwrap();
+        let (db, rdb) = open_db(db_dir.path()).await;
+        let store = Arc::new(InMemoryChunkStore::new());
+        let (asm, _, _) = make_assembler(
+            &target, db, rdb, store, ArchivePolicy::Trash { max_age_days: 0 },
+        );
+
+        let src = target.path().join("original.txt");
+        let dst = target.path().join("original.conflicted.20260101T000000.host-aabbccdd.txt");
+        let content = b"local winning version content";
+        std::fs::write(&src, content).unwrap();
+
+        asm.write_conflict_copy(&src, &dst).await.unwrap();
+
+        // Conflict copy must have the same content.
+        assert_eq!(std::fs::read(&dst).unwrap(), content, "conflict copy must be byte-for-byte identical");
+
+        // Source must be untouched.
+        assert_eq!(std::fs::read(&src).unwrap(), content, "source must not be modified");
+
+        // No leftover tmp files.
+        let leftover: Vec<_> = std::fs::read_dir(target.path()).unwrap().flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".librevault_tmp_"))
+            .collect();
+        assert!(leftover.is_empty(), "no tmp files must remain: {leftover:?}");
+    }
+
+    #[tokio::test]
+    async fn write_conflict_copy_noop_when_source_absent() {
+        let db_dir = TempDir::new().unwrap();
+        let target = TempDir::new().unwrap();
+        let (db, rdb) = open_db(db_dir.path()).await;
+        let store = Arc::new(InMemoryChunkStore::new());
+        let (asm, _, _) = make_assembler(
+            &target, db, rdb, store, ArchivePolicy::Trash { max_age_days: 0 },
+        );
+
+        let src = target.path().join("does_not_exist.txt");
+        let dst = target.path().join("does_not_exist.conflicted.txt");
+
+        // Must not error.
+        asm.write_conflict_copy(&src, &dst).await.unwrap();
+
+        // Destination must not be created.
+        assert!(!dst.exists(), "conflict copy must not be created when source is absent");
+    }
+
+    #[tokio::test]
+    async fn write_conflict_copy_creates_parent_dirs() {
+        let db_dir = TempDir::new().unwrap();
+        let target = TempDir::new().unwrap();
+        let (db, rdb) = open_db(db_dir.path()).await;
+        let store = Arc::new(InMemoryChunkStore::new());
+        let (asm, _, _) = make_assembler(
+            &target, db, rdb, store, ArchivePolicy::Trash { max_age_days: 0 },
+        );
+
+        let src = target.path().join("file.txt");
+        std::fs::write(&src, b"nested conflict test").unwrap();
+
+        // Destination inside a sub-directory that does not yet exist.
+        let dst = target.path().join("subdir").join("nested").join("file.conflicted.txt");
+
+        asm.write_conflict_copy(&src, &dst).await.unwrap();
+
+        assert!(dst.exists(), "conflict copy must be created even when parent dirs are missing");
+        assert_eq!(std::fs::read(&dst).unwrap(), b"nested conflict test");
+    }
+
     #[tokio::test]
     async fn assembler_creates_directory() {
         let db_dir = TempDir::new().unwrap();

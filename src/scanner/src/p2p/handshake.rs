@@ -141,6 +141,36 @@ impl request_response::Codec for HandshakeCodec {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use tempfile::TempDir;
+
+    use super::detect_mtime_precise;
+
+    /// On any filesystem that supports sub-second mtime (NTFS, ext4, btrfs, xfs,
+    /// APFS), `detect_mtime_precise` must return `true` for a real temp dir.
+    #[test]
+    fn detect_mtime_precise_returns_true_for_local_tmpdir() {
+        let dir = TempDir::new().unwrap();
+        assert!(
+            detect_mtime_precise(dir.path()),
+            "local temp dir must be detected as mtime-precise"
+        );
+    }
+
+    /// A path that does not exist (write will fail) must return `false`.
+    #[test]
+    fn detect_mtime_precise_returns_false_for_nonexistent_path() {
+        let dir = TempDir::new().unwrap();
+        let phantom = dir.path().join("no_such_subdir");
+        // `phantom` does not exist, so writing the probe file will fail.
+        assert!(
+            !detect_mtime_precise(&phantom),
+            "non-existent path must not be detected as mtime-precise"
+        );
+    }
+}
+
 async fn read_proto<T, M>(io: &mut T) -> io::Result<M>
 where
     T: AsyncRead + Unpin + Send,
