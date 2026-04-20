@@ -1,6 +1,8 @@
 syntax = "proto3";
 package librevault.protocol.v1;
 
+import "meta.proto";
+
 // Broadcast: a new snapshot is indexed and available for download.
 // Receiving peers request MetaReply (§2.5) if they lack this revision.
 message HaveMeta {
@@ -43,6 +45,10 @@ message MetaRequest {
 message MetaReply {
   SignedMeta smeta    = 1;
   bytes      bitfield = 2;
+  // DataStream and ChunkMetadata needed by the receiver to set up chunk downloads.
+  // Populated by the responder when it has a DataStream associated with the file.
+  librevault.meta.v2.DataStream            datastream = 3;
+  repeated librevault.meta.v2.ChunkMetadata chunk_mds  = 4;
 }
 
 message BlockRequest {

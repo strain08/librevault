@@ -287,6 +287,62 @@ impl Assembler {
 
     // ── Conflict copy ─────────────────────────────────────────────────────────
 
+    /// Assemble a remote loser's content directly to `conflict_path` without
+    /// touching the canonical path.
+    ///
+    /// Used when the local version wins a conflict: the remote loser's content
+    /// is written to the conflict-copy path.  For inline and empty files the
+    /// content is embedded in the metadata and can be written immediately.
+    /// For chunked files the chunks may not be locally available, so only a
+    /// warning is logged and `Ok(())` is returned (conflict copy is skipped).
+    pub async fn assemble_conflict_copy(
+        &self,
+        loser: &ObjectMetadata,
+        conflict_path: &Path,
+    ) -> Result<(), AssemblerError> {
+        if let Some(parent) = conflict_path.parent() {
+            tokio::fs::create_dir_all(parent)
+                .await
+                .map_err(|e| io_err(parent, e))?;
+        }
+        match &loser.content {
+            None => {
+                let tmp = tmp_path(conflict_path);
+                if let Err(e) = tokio::fs::File::create(&tmp).await {
+                    return Err(io_err(&tmp, e));
+                }
+                if let Err(e) = tokio::fs::rename(&tmp, conflict_path).await {
+                    let _ = tokio::fs::remove_file(&tmp).await;
+                    return Err(io_err(conflict_path, e));
+                }
+            }
+            Some(Content::InlineData(enc_data)) => {
+                let plaintext = enc_data
+                    .decrypt(&self.encryption_key)
+                    .ok_or_else(|| AssemblerError::DecryptionFailed(conflict_path.to_owned()))?;
+                let tmp = tmp_path(conflict_path);
+                if let Err(e) = tokio::fs::write(&tmp, &plaintext).await {
+                    let _ = tokio::fs::remove_file(&tmp).await;
+                    return Err(io_err(&tmp, e));
+                }
+                if let Err(e) = tokio::fs::rename(&tmp, conflict_path).await {
+                    let _ = tokio::fs::remove_file(&tmp).await;
+                    return Err(io_err(conflict_path, e));
+                }
+            }
+            Some(Content::StreamRef(_)) => {
+                warn!(
+                    "assemble_conflict_copy: chunked remote loser not yet supported \
+                     (chunks may not be downloaded) — conflict copy skipped for {:?}",
+                    conflict_path
+                );
+                return Ok(());
+            }
+        }
+        debug!("Wrote remote conflict copy: {conflict_path:?}");
+        Ok(())
+    }
+
     /// Copy the current on-disk file at `abs_path` to `conflict_copy_dest`.
     ///
     /// Called when the local version is the *loser* in conflict resolution: the

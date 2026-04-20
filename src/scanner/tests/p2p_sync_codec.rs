@@ -84,6 +84,8 @@ fn meta_reply_roundtrip() {
         response: Some(sync_response::Response::MetaReply(MetaReply {
             smeta: Some(SignedMeta { meta: meta_bytes.clone(), signature: sig_bytes.clone() }),
             bitfield: bitfield.clone(),
+            datastream: None,
+            chunk_mds: vec![],
         })),
     };
 

@@ -60,10 +60,13 @@ use librevault_core::proto::{
     pub_sub_message, sync_request, sync_response,
 };
 
+use crate::bucket::BucketCmd;
 use crate::chunkstorage::ChunkProvider;
 use crate::datastream_storage::DataStreamStorage;
 use crate::downloader::DownloaderCmd;
+use crate::rdb::RocksDBObjectCRUD;
 use librevault_core::encryption::EncryptedDataExt;
+use librevault_core::proto::{ChunkMetadata, DataStream};
 use librevault_core::secret::Secret;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
@@ -169,6 +172,16 @@ pub enum P2PCmd {
     SendSyncResponse {
         channel: request_response::ResponseChannel<SyncResponse>,
         response: SyncResponse,
+    },
+    /// Register the bucket command channel for a folder so MetaReply can trigger assembly.
+    RegisterBucket {
+        folder_id: Vec<u8>,
+        tx: mpsc::Sender<BucketCmd>,
+    },
+    /// Register the SignedMetaStorage for a folder (for late binding after spawn_bucket).
+    RegisterMetaStore {
+        folder_id: Vec<u8>,
+        store: Arc<SignedMetaStorage>,
     },
     /// Send a `ChokeSignal` to `peer_id` for `folder_id` (§2.9).
     ChokePeer { folder_id: Vec<u8>, peer_id: PeerId },
@@ -356,6 +369,9 @@ struct FolderState {
     /// Channel to the folder's Downloader task (§2.7).  `None` until
     /// `P2PCmd::RegisterDownloader` is received from the bucket.
     downloader_tx: Option<mpsc::Sender<DownloaderCmd>>,
+    /// Channel to the folder's Bucket task — used to forward verified MetaReply
+    /// as `BucketCmd::ApplyRemoteMeta` (§2.9 milestone).
+    bucket_cmd_tx: Option<mpsc::Sender<BucketCmd>>,
     /// Per-peer choke/interest state (§2.9).
     peer_choke: HashMap<PeerId, PeerChokeState>,
 }
@@ -435,6 +451,7 @@ pub fn spawn_p2p(id_keys: Keypair, folders: Vec<FolderConfig>) -> P2PHandle {
                 dss: fc.dss,
                 chunk_store: fc.chunk_store,
                 downloader_tx: None,
+                bucket_cmd_tx: None,
                 peer_choke: HashMap::new(),
             };
             (folder_id, state)
@@ -592,6 +609,24 @@ pub fn spawn_p2p(id_keys: Keypair, folders: Vec<FolderConfig>) -> P2PHandle {
                                     "RegisterUploader: unknown folder {}",
                                     hex::encode(&folder_id),
                                 );
+                            }
+                        }
+                        Some(P2PCmd::RegisterBucket { folder_id, tx }) => {
+                            let mut state_guard = state_for_task.lock().await;
+                            if let Some(fs) = state_guard.folders.get_mut(&folder_id) {
+                                debug!("RegisterBucket for folder {}", hex::encode(&folder_id));
+                                fs.bucket_cmd_tx = Some(tx);
+                            } else {
+                                warn!("RegisterBucket: unknown folder {}", hex::encode(&folder_id));
+                            }
+                        }
+                        Some(P2PCmd::RegisterMetaStore { folder_id, store }) => {
+                            let mut state_guard = state_for_task.lock().await;
+                            if let Some(fs) = state_guard.folders.get_mut(&folder_id) {
+                                debug!("RegisterMetaStore for folder {}", hex::encode(&folder_id));
+                                fs.meta_store = Some(store);
+                            } else {
+                                warn!("RegisterMetaStore: unknown folder {}", hex::encode(&folder_id));
                             }
                         }
                         Some(P2PCmd::SendSyncResponse { channel, response }) => {
@@ -1353,12 +1388,32 @@ fn on_meta_request(
         }
     };
 
+    // Decode the ObjectMetadata to look up the DataStream + ChunkMDs.
+    let (datastream, chunk_mds) = if let Ok(obj) = ObjectMetadata::decode(signed_meta.meta.as_slice()) {
+        if let Some(librevault_core::proto::object_metadata::Content::StreamRef(stream_ref)) = &obj.content {
+            if let Some(dss) = &folder.dss {
+                let ds = dss.get_entity(stream_ref);
+                let cms: Vec<ChunkMetadata> = ds.as_ref().map(|d: &DataStream| {
+                    d.chunk_md.iter().filter_map(|refh| dss.get_chunk_md(refh)).collect()
+                }).unwrap_or_default();
+                (ds, cms)
+            } else {
+                (None, vec![])
+            }
+        } else {
+            (None, vec![])
+        }
+    } else {
+        (None, vec![])
+    };
+
     let response = SyncResponse {
         folder_id: folder_id.to_vec(),
         response: Some(sync_response::Response::MetaReply(MetaReply {
             smeta: Some(signed_meta),
-            // §2.7 will compute the actual bitfield from chunkstorage; empty for now.
             bitfield: vec![],
+            datastream,
+            chunk_mds,
         })),
     };
 
@@ -1578,4 +1633,52 @@ fn on_meta_reply(
         hex::encode(folder_id),
         hex::encode(&path_id),
     );
+
+    // Store DataStream + ChunkMDs in our local DSS so the bucket can schedule downloads.
+    if let Some(dss) = &folder.dss {
+        if let Some(ds) = &meta_reply.datastream {
+            dss.put_datastream(ds);
+        }
+        for cm in &meta_reply.chunk_mds {
+            dss.put_chunk_md(cm);
+        }
+    }
+
+    // Notify the downloader that the sender has these chunks (from the DataStream).
+    if let Some(downloader_tx) = &folder.downloader_tx {
+        if let Some(ds) = &meta_reply.datastream {
+            for chunk_refh in &ds.chunk_md {
+                // Resolve ct_hash from the DSS (just stored above).
+                let ct_hash = if let Some(dss) = &folder.dss {
+                    dss.get_chunk_md(chunk_refh)
+                        .and_then(|cm| cm.chunk)
+                        .map(|c| c.multihash)
+                } else {
+                    None
+                };
+                if let Some(ct) = ct_hash {
+                    let _ = downloader_tx.try_send(DownloaderCmd::PeerHasChunk {
+                        folder_id: folder_id.to_vec(),
+                        peer_id: peer,
+                        ct_hash: ct,
+                    });
+                }
+            }
+        }
+    }
+
+    // Forward the decoded ObjectMetadata to the bucket for conflict detection + assembly.
+    if let Some(bucket_tx) = &folder.bucket_cmd_tx {
+        info!(
+            "on_meta_reply: forwarding ApplyRemoteMeta to bucket for path={} mtime={}",
+            hex::encode(&object_meta.path),
+            object_meta.filetimes.as_ref().map(|ft| ft.mtime).unwrap_or(0),
+        );
+        let _ = bucket_tx.try_send(BucketCmd::ApplyRemoteMeta {
+            meta: object_meta,
+            all_peers_lwt_capable: folder.all_peers_lwt_capable(),
+            remote_device_name: peer.to_string(),
+            remote_short_peer_id: hex::encode(&peer.to_bytes()[..4]),
+        });
+    }
 }

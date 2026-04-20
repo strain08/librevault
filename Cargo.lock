@@ -4483,6 +4483,7 @@ dependencies = [
  "thiserror 1.0.65",
  "tokio",
  "tracing",
+ "tracing-subscriber",
  "walkdir",
 ]
 

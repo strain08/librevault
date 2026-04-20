@@ -40,6 +40,7 @@ use std::sync::Arc;
 
 use librevault_core::indexer::reference::ReferenceMaker;
 use librevault_core::proto::{ObjectMetadata, ReferenceHash};
+use tracing::debug;
 
 use crate::object_storage::ObjectMetadataStorage;
 use crate::rdb::RocksDBObjectCRUD;
@@ -113,19 +114,23 @@ impl ConflictDetector {
         remote_meta: &ObjectMetadata,
     ) -> ConflictOutcome {
         let path = &remote_meta.path;
+        let path_hex = hex::encode(path);
         let (_, remote_ref) = remote_meta.reference();
 
         let Some(local_latest) = self.latest_for_path(local_head, path) else {
+            debug!("[conflict::detect] path={path_hex} → NewPath (no local history)");
             return ConflictOutcome::NewPath;
         };
 
         let (_, local_ref) = local_latest.reference();
         if local_ref == remote_ref {
+            debug!("[conflict::detect] path={path_hex} → Identical");
             return ConflictOutcome::Identical;
         }
 
         let local_history = self.history_refs_for_path(local_head, path);
         if local_history.contains(&remote_ref) {
+            debug!("[conflict::detect] path={path_hex} → LocalAhead (remote ref in local history)");
             return ConflictOutcome::LocalAhead;
         }
 
@@ -138,6 +143,13 @@ impl ConflictDetector {
         let remote_mtime = remote_meta.filetimes.as_ref().map(|ft| ft.mtime).unwrap_or(0);
         let local_mtime = local_latest.filetimes.as_ref().map(|ft| ft.mtime).unwrap_or(0);
 
+        debug!(
+            "[conflict::detect] path={path_hex} remote_mtime={remote_mtime} local_mtime={local_mtime} \
+             local_head={} local_history_len={}",
+            local_head.map(|r| hex::encode(&r.multihash[..4])).unwrap_or_else(|| "None".into()),
+            local_history.len(),
+        );
+
         let all_versions = self.all_versions_for_path(local_head, path);
         let best_ancestor = all_versions
             .iter()
@@ -145,15 +157,33 @@ impl ConflictDetector {
             .max_by_key(|v| v.filetimes.as_ref().map(|ft| ft.mtime).unwrap_or(0))
             .cloned();
 
+        debug!(
+            "[conflict::detect] path={path_hex} all_versions_count={} best_ancestor_mtime={:?}",
+            all_versions.len(),
+            best_ancestor.as_ref().and_then(|v| v.filetimes.as_ref()).map(|ft| ft.mtime),
+        );
+
         match best_ancestor {
-            None => ConflictOutcome::LocalAhead,
+            None => {
+                // No local version is old enough to be an ancestor of the remote.
+                // Both sides independently started from a point before we have any
+                // local history → this is a conflict, not local-ahead.
+                // (LocalAhead is already handled above via history_refs_for_path.)
+                debug!("[conflict::detect] path={path_hex} → Conflict (no shared ancestor — both sides created independently)");
+                ConflictOutcome::Conflict {
+                    local_meta: local_latest,
+                    remote_meta: remote_meta.clone(),
+                }
+            }
             Some(ancestor) => {
                 let (_, ancestor_ref) = ancestor.reference();
                 // If our current local version IS the ancestor and remote is strictly
                 // newer, the remote is a clean update — no conflict.
                 if ancestor_ref == local_ref && remote_mtime > local_mtime {
+                    debug!("[conflict::detect] path={path_hex} → NoConflict (remote is clean forward update)");
                     ConflictOutcome::NoConflict
                 } else {
+                    debug!("[conflict::detect] path={path_hex} → Conflict (both sides independently modified)");
                     ConflictOutcome::Conflict {
                         local_meta: local_latest,
                         remote_meta: remote_meta.clone(),

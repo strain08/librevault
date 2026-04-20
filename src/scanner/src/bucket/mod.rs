@@ -24,11 +24,13 @@ use librevault_core::indexer::reference::ReferenceMaker;
 use librevault_core::path::PointerPath;
 use librevault_core::proto::object_metadata::ObjectType;
 use librevault_core::proto::{ObjectMetadata, ReferenceHash};
+use prost::Message as _;
 use migration::{Migrator, MigratorTrait};
 use rocksdb::{DBCompressionType, Options, DB};
 use sea_orm::{ConnectOptions, Database};
 use tokio::sync::mpsc;
 use tracing::info;
+use hex;
 
 use crate::archive::{ArchivePolicy, Archiver};
 use crate::assembler::Assembler;
@@ -42,6 +44,7 @@ use crate::downloader::{DownloaderCmd, DownloaderHandle, spawn_downloader};
 use crate::p2p::P2PCmd;
 use crate::indexer::preset::IndexerPreset;
 use crate::datastream_storage::DataStreamStorage;
+use crate::signed_meta_storage::{SignedMetaStorage, path_id_of, revision_of};
 use crate::directory_watcher::{
     spawn_directory_watcher, DirectoryWatcherHandle, WatcherChange, WatcherChangeKind,
 };
@@ -147,6 +150,11 @@ struct BucketState {
     secret: Option<librevault_core::secret::Secret>,
     /// The folder identifier (§2.7).
     folder_id: Option<Vec<u8>>,
+    /// P2P command channel for publishing HaveMeta/HaveChunk announcements.
+    p2p_cmd_tx: Option<mpsc::Sender<P2PCmd>>,
+    /// SignedMeta storage — used to sign and persist ObjectMetadata, and to
+    /// serve MetaRequest replies via the shared Arc passed to the P2P layer.
+    meta_store: Option<Arc<SignedMetaStorage>>,
 }
 
 /// Initialize all per-bucket stores and spawn the bucket task.
@@ -228,7 +236,13 @@ pub async fn spawn_bucket(
 
     // Spawn the Downloader if P2P and a folder secret are available (§2.7).
     let folder_id = secret.as_ref().map(|s| s.get_id());
-    let downloader = match (p2p_cmd_tx, secret.as_ref(), folder_id.as_ref()) {
+
+    // Create the SignedMetaStorage backed by the same RocksDB instance.
+    let meta_store: Option<Arc<SignedMetaStorage>> = folder_id.as_ref().map(|_| {
+        Arc::new(SignedMetaStorage::new(db.clone()))
+    });
+
+    let downloader = match (p2p_cmd_tx.as_ref(), secret.as_ref(), folder_id.as_ref()) {
         (Some(p2p_tx), Some(sec), Some(fid)) => {
             let mut secrets = std::collections::HashMap::new();
             secrets.insert(fid.clone(), sec.clone());
@@ -249,6 +263,18 @@ pub async fn spawn_bucket(
                 dss: dss.clone(),
                 chunk_store: Arc::new(OpenStorage::new(ms.clone(), dss.clone())),
             });
+            // Register the bucket cmd channel for MetaReply forwarding.
+            let _ = p2p_tx.try_send(P2PCmd::RegisterBucket {
+                folder_id: fid.clone(),
+                tx: cmd_tx.clone(),
+            });
+            // Register the SignedMetaStorage so the P2P layer can serve MetaRequests.
+            if let Some(ms_arc) = &meta_store {
+                let _ = p2p_tx.try_send(P2PCmd::RegisterMetaStore {
+                    folder_id: fid.clone(),
+                    store: Arc::clone(ms_arc),
+                });
+            }
             Some(dl)
         }
         _ => None,
@@ -272,6 +298,8 @@ pub async fn spawn_bucket(
         downloader,
         secret,
         folder_id,
+        p2p_cmd_tx,
+        meta_store,
     };
 
     tokio::spawn(run_bucket(cmd_rx, event_rx, state));
@@ -300,6 +328,11 @@ async fn run_bucket(
                 match cmd {
                     BucketCmd::ReindexAll => {
                         let paths = state.ms.list_dirty_paths();
+                        info!(
+                            "[bucket] ReindexAll: {} paths found, last_snapshot_ref={}",
+                            paths.len(),
+                            state.last_snapshot_ref.as_ref().map(|r| hex::encode(&r.multihash[..4])).unwrap_or_else(|| "None".into()),
+                        );
                         for path in paths {
                             if state.ignorer.is_ignored(&path, path.is_dir()) {
                                 continue;
@@ -367,9 +400,50 @@ async fn run_bucket(
                             state.dss.put_entity(ds);
                         }
                         for chunk in &chunks {
-                            state.dss.put_entity(chunk);
+                            state.dss.put_chunk_md(chunk);
                         }
 
+                        // Sign each object and store it in the SignedMetaStorage, then
+                        // announce it to peers via HaveMeta gossipsub.
+                        if let (Some(sec), Some(fid), Some(p2p_tx)) = (
+                            &state.secret, &state.folder_id, &state.p2p_cmd_tx
+                        ) {
+                            for object in &objects {
+                                let meta_bytes = object.encode_to_vec();
+                                if let Ok(signature) = sec.sign(&meta_bytes) {
+                                    let signed_meta = librevault_core::proto::SignedMeta {
+                                        meta: meta_bytes,
+                                        signature,
+                                    };
+                                    if let Some(ms) = &state.meta_store {
+                                        ms.put(&path_id_of(object), revision_of(object), &signed_meta);
+                                    }
+                                }
+                                let path_revision = librevault_core::proto::PathRevision {
+                                    path_id: path_id_of(object),
+                                    revision: revision_of(object),
+                                };
+                                let _ = p2p_tx.try_send(P2PCmd::PublishHaveMeta {
+                                    folder_id: fid.clone(),
+                                    path_revision,
+                                    bitfield: vec![],
+                                });
+                            }
+                            // Announce each available chunk.
+                            for chunk in &chunks {
+                                if let Some(ct_refh) = &chunk.chunk {
+                                    let _ = p2p_tx.try_send(P2PCmd::PublishHaveChunk {
+                                        folder_id: fid.clone(),
+                                        ct_hash: ct_refh.multihash.clone(),
+                                    });
+                                }
+                            }
+                        }
+
+                        info!(
+                            "[bucket] last_snapshot_ref updated → {}",
+                            hex::encode(&new_ref.multihash[..4]),
+                        );
                         state.last_snapshot_ref = Some(new_ref);
                     }
                 }
@@ -563,21 +637,26 @@ async fn apply_remote_meta(
     remote_device_name: &str,
     remote_short_peer_id: &str,
 ) {
+    let remote_mtime = remote_meta.filetimes.as_ref().map(|ft| ft.mtime).unwrap_or(0);
+    tracing::info!(
+        "[apply_remote_meta] path={} remote_mtime={remote_mtime} local_head={} lwt_capable={all_peers_lwt_capable}",
+        hex::encode(&remote_meta.path),
+        state.last_snapshot_ref.as_ref().map(|r| hex::encode(&r.multihash[..4])).unwrap_or_else(|| "None".into()),
+    );
     let outcome = state.detector.detect(state.last_snapshot_ref.as_ref(), &remote_meta);
 
     match outcome {
         ConflictOutcome::Identical => {
-            // Content unchanged — nothing to do.
+            tracing::info!("[apply_remote_meta] → Identical, skipping");
         }
         ConflictOutcome::LocalAhead => {
-            // Our local version is newer than the remote — skip.
-            tracing::debug!(
-                "apply_remote_meta: local ahead for path {:?} — skipping",
+            tracing::info!(
+                "[apply_remote_meta] → LocalAhead for path {} — skipping",
                 hex::encode(&remote_meta.path),
             );
         }
         ConflictOutcome::NewPath | ConflictOutcome::NoConflict => {
-            // Safe to apply the remote version directly (or queue for download).
+            tracing::info!("[apply_remote_meta] → NewPath/NoConflict, assembling");
             request_or_assemble(state, remote_meta).await;
         }
         ConflictOutcome::Conflict { local_meta, remote_meta: remote } => {
@@ -586,6 +665,13 @@ async fn apply_remote_meta(
             let resolution = Resolver::new(all_peers_lwt_capable).resolve(local_meta, remote);
             let winner_ref = resolution.winner.reference().1;
             let remote_won = winner_ref == remote_ref;
+            tracing::info!(
+                "[apply_remote_meta] → Conflict! strategy={:?} remote_won={remote_won} \
+                 winner_mtime={} loser_mtime={}",
+                resolution.strategy,
+                resolution.winner.filetimes.as_ref().map(|ft| ft.mtime).unwrap_or(0),
+                resolution.loser.filetimes.as_ref().map(|ft| ft.mtime).unwrap_or(0),
+            );
 
             tracing::info!(
                 "Conflict resolved ({:?}) for path {}: winner_mtime={} loser_mtime={}",
@@ -614,18 +700,29 @@ async fn apply_remote_meta(
                     &local_device,
                     "0000000", // Phase 2.x: replaced with actual local short peer_id
                 );
+                tracing::info!("[apply_remote_meta] remote wins → writing local conflict copy to {copy_path:?}");
                 if let Err(e) = state.assembler.write_conflict_copy(&abs_path, &copy_path).await {
                     tracing::warn!("apply_remote_meta: write conflict copy failed: {e}");
                 }
                 request_or_assemble(state, resolution.winner).await;
             } else {
-                // Remote version is the loser — its conflict copy requires chunk download.
-                // Queue it for download; assemble the local winner directly.
-                let _ = (remote_device_name, remote_short_peer_id);
-                request_or_assemble(state, resolution.loser).await;
-                if let Err(e) = state.assembler.assemble(&resolution.winner).await {
-                    tracing::warn!("apply_remote_meta: assemble local winner failed: {e}");
+                // Local version wins. Remote is the loser.
+                // Write the remote loser's content to a conflict-copy path so the
+                // user can inspect the discarded remote version.  For inline files
+                // the content is embedded in the metadata and written immediately;
+                // for chunked files this is a best-effort no-op (chunks may not
+                // be locally cached yet — future phase will handle this).
+                let copy_path = conflict_copy_path(
+                    &abs_path,
+                    &resolution.loser,
+                    remote_device_name,
+                    remote_short_peer_id,
+                );
+                tracing::info!("[apply_remote_meta] local wins → writing remote conflict copy to {copy_path:?}");
+                if let Err(e) = state.assembler.assemble_conflict_copy(&resolution.loser, &copy_path).await {
+                    tracing::warn!("apply_remote_meta: write remote conflict copy failed: {e}");
                 }
+                // Local winner is already on disk — no assembly needed.
             }
         }
     }
