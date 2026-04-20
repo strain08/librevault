@@ -49,7 +49,7 @@ use libp2p::{
     multiaddr::multiaddr,
     noise,
     request_response,
-    swarm::{NetworkBehaviour, SwarmEvent},
+    swarm::{NetworkBehaviour, SwarmEvent, dial_opts::{DialOpts, PeerCondition}},
     tcp, yamux,
 };
 use prost::Message as ProstMessage;
@@ -378,6 +378,9 @@ struct FolderState {
     bucket_cmd_tx: Option<mpsc::Sender<BucketCmd>>,
     /// Per-peer choke/interest state (§2.9).
     peer_choke: HashMap<PeerId, PeerChokeState>,
+    /// HaveMeta messages that arrived before meta_store was registered; replayed
+    /// once RegisterMetaStore is processed.
+    pending_have_meta: Vec<(PeerId, HaveMeta)>,
 }
 
 impl FolderState {
@@ -458,6 +461,7 @@ pub fn spawn_p2p(id_keys: Keypair, folders: Vec<FolderConfig>) -> P2PHandle {
                 downloader_tx: None,
                 bucket_cmd_tx: None,
                 peer_choke: HashMap::new(),
+                pending_have_meta: Vec::new(),
             };
             (folder_id, state)
         })
@@ -626,12 +630,23 @@ pub fn spawn_p2p(id_keys: Keypair, folders: Vec<FolderConfig>) -> P2PHandle {
                             }
                         }
                         Some(P2PCmd::RegisterMetaStore { folder_id, store }) => {
-                            let mut state_guard = state_for_task.lock().await;
-                            if let Some(fs) = state_guard.folders.get_mut(&folder_id) {
-                                debug!("RegisterMetaStore for folder {}", hex::encode(&folder_id));
-                                fs.meta_store = Some(store);
-                            } else {
-                                warn!("RegisterMetaStore: unknown folder {}", hex::encode(&folder_id));
+                            let pending = {
+                                let mut state_guard = state_for_task.lock().await;
+                                if let Some(fs) = state_guard.folders.get_mut(&folder_id) {
+                                    debug!("RegisterMetaStore for folder {}", hex::encode(&folder_id));
+                                    fs.meta_store = Some(store);
+                                    std::mem::take(&mut fs.pending_have_meta)
+                                } else {
+                                    warn!("RegisterMetaStore: unknown folder {}", hex::encode(&folder_id));
+                                    vec![]
+                                }
+                            };
+                            if !pending.is_empty() {
+                                debug!("RegisterMetaStore: replaying {} buffered HaveMeta message(s)", pending.len());
+                                let mut state_guard = state_for_task.lock().await;
+                                for (source, hm) in pending {
+                                    on_have_meta(&mut swarm, &mut state_guard, &folder_id, source, source, hm);
+                                }
                             }
                         }
                         Some(P2PCmd::SendSyncResponse { channel, response }) => {
@@ -712,14 +727,22 @@ fn handle_swarm_event(
         }
 
         SwarmEvent::Behaviour(NodeBehaviourEvent::Mdns(mdns::Event::Discovered(peers))) => {
-            // Deduplicate by PeerId: each peer may appear on several interfaces in one batch.
-            // We pick the first address and skip the rest once a dial is queued.
-            let mut dialed = HashSet::new();
+            // Collect all addresses per peer, then dial with all of them so libp2p
+            // tries each in order — avoids failures when the batch includes stale
+            // addresses from previous daemon runs.
+            let mut peer_addrs: HashMap<PeerId, Vec<Multiaddr>> = HashMap::new();
             for (peer_id, addr) in peers {
                 swarm.behaviour_mut().kad.add_address(&peer_id, addr.clone());
-                if !swarm.is_connected(&peer_id) && dialed.insert(peer_id) {
-                    info!("mDNS: dialing {peer_id} at {addr}");
-                    if let Err(e) = swarm.dial(addr) {
+                peer_addrs.entry(peer_id).or_default().push(addr);
+            }
+            for (peer_id, addrs) in peer_addrs {
+                if !swarm.is_connected(&peer_id) {
+                    info!("mDNS: dialing {peer_id} with {} address(es)", addrs.len());
+                    let opts = DialOpts::peer_id(peer_id)
+                        .addresses(addrs)
+                        .condition(PeerCondition::Disconnected)
+                        .build();
+                    if let Err(e) = swarm.dial(opts) {
                         warn!("mDNS dial error: {e}");
                     }
                 }
@@ -1032,7 +1055,7 @@ fn on_gossipsub_message(
 /// Handle a `HaveMeta` announcement: request the revision if we don't have it (§2.5).
 fn on_have_meta(
     swarm: &mut libp2p::Swarm<NodeBehaviour>,
-    state: &SwarmState,
+    state: &mut SwarmState,
     folder_id: &[u8],
     source: PeerId,
     propagation_source: PeerId,
@@ -1054,14 +1077,21 @@ fn on_have_meta(
         hm.bitfield.len(),
     );
 
-    let folder = match state.folders.get(folder_id) {
+    let folder = match state.folders.get_mut(folder_id) {
         Some(f) => f,
         None => return,
     };
 
+    if folder.meta_store.is_none() {
+        // meta_store not yet registered — buffer for replay after RegisterMetaStore
+        debug!("[p2p] meta_store not ready, buffering HaveMeta path_id={}", hex::encode(&rev.path_id));
+        folder.pending_have_meta.push((source, HaveMeta { revision: Some(rev), bitfield: hm.bitfield }));
+        return;
+    }
+
     let meta_store = match &folder.meta_store {
         Some(s) => s,
-        None => return,  // no storage configured — skip meta sync
+        None => unreachable!(),
     };
 
     if meta_store.has(&rev.path_id, rev.revision) {
