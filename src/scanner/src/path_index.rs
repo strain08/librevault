@@ -50,11 +50,4 @@ impl PathIndex {
         }
     }
 
-    /// Remove a path from the index (called when a file is deleted).
-    pub async fn remove(&self, path: &[u8]) {
-        let _ = path_index::Entity::delete_many()
-            .filter(path_index::Column::Path.eq(path.to_vec()))
-            .exec(&*self.rdb)
-            .await;
-    }
 }

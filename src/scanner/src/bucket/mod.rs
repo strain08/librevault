@@ -14,7 +14,7 @@
 //! - `index.rdb/` — RocksDB (snapshots, objects, datastreams)
 //! - `state.db3` — SQLite (materialized chunk locations + path mtime index)
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -22,7 +22,6 @@ use std::time::{Duration, Instant, SystemTime};
 
 use librevault_core::indexer::reference::ReferenceMaker;
 use librevault_core::path::PointerPath;
-use librevault_core::proto::object_metadata::ObjectType;
 use librevault_core::proto::{ObjectMetadata, ReferenceHash};
 use prost::Message as _;
 use migration::{Migrator, MigratorTrait};
@@ -155,6 +154,11 @@ struct BucketState {
     /// SignedMeta storage — used to sign and persist ObjectMetadata, and to
     /// serve MetaRequest replies via the shared Arc passed to the P2P layer.
     meta_store: Option<Arc<SignedMetaStorage>>,
+    /// PointerPath bytes of paths whose next watcher `Deleted` event should be
+    /// suppressed because the deletion was performed by remote assembly, not by
+    /// the local user.  Prevents B from creating a local deletion snapshot with
+    /// a newer timestamp that would then conflict with A's subsequent resurrection.
+    suppressed_deletions: HashSet<Vec<u8>>,
 }
 
 /// Initialize all per-bucket stores and spawn the bucket task.
@@ -307,6 +311,7 @@ pub async fn spawn_bucket(
         folder_id,
         p2p_cmd_tx,
         meta_store,
+        suppressed_deletions: HashSet::new(),
     };
 
     tokio::spawn(run_bucket(cmd_rx, event_rx, state));
@@ -361,13 +366,26 @@ async fn run_bucket(
                         remote_device_name,
                         remote_short_peer_id,
                     } => {
-                        apply_remote_meta(
+                        let suppressed = apply_remote_meta(
                             &state,
                             meta,
                             all_peers_lwt_capable,
                             &remote_device_name,
                             &remote_short_peer_id,
                         ).await;
+                        // Suppress the echo: if apply_remote_meta assembled a deletion,
+                        // the file watcher will fire a Deleted event for the removed path.
+                        // We mark the path so process_ready_change skips it — preventing
+                        // B from creating a local deletion snapshot with a timestamp newer
+                        // than A's, which would cause a false conflict on resurrection.
+                        if let Some((path_bytes, del_mtime)) = suppressed {
+                            state.suppressed_deletions.insert(path_bytes.clone());
+                            state.path_index.upsert(&path_bytes, del_mtime).await;
+                            // Clear any already-queued pending debounce entry for this path.
+                            if let Ok(abs) = PointerPath::from(path_bytes).as_path(Some(&state.root)) {
+                                pending.remove(&abs);
+                            }
+                        }
                     }
                     BucketCmd::AssembleNow { meta } => {
                         if let Err(e) = state.assembler.assemble(&meta).await {
@@ -406,11 +424,10 @@ async fn run_bucket(
                                 .as_ref()
                                 .map(|ft| ft.mtime)
                                 .unwrap_or(0);
-                            if object.r#type == ObjectType::Deleted as i32 {
-                                state.path_index.remove(&object.path).await;
-                            } else {
-                                state.path_index.upsert(&object.path, mtime_ns).await;
-                            }
+                            // Always upsert — deletions set a revision watermark so
+                            // re-created files get min_revision > T_del, preventing
+                            // B from falsely matching the pre-deletion revision.
+                            state.path_index.upsert(&object.path, mtime_ns).await;
                         }
                         for ds in &datastreams {
                             state.dss.put_entity(ds);
@@ -592,7 +609,15 @@ async fn process_ready_change(path: &PathBuf, kind: WatcherChangeKind, is_dir: b
                 info!("[bucket] PointerPath failed for deleted {:?}", path);
                 return;
             };
-            let last_revision = state.path_index.get_mtime(&pp.into_vec()).await;
+            let path_bytes = pp.into_vec();
+
+            // Suppress the echo of deletions performed by remote assembly.
+            if state.suppressed_deletions.remove(&path_bytes) {
+                info!("[bucket] Suppressed deletion echo for {:?}", path);
+                return;
+            }
+
+            let last_revision = state.path_index.get_mtime(&path_bytes).await;
             if last_revision.is_none() {
                 info!("[bucket] Deleted but not known, skipping: {:?}", path);
                 return;
@@ -707,13 +732,17 @@ async fn request_or_assemble(state: &BucketState, meta: ObjectMetadata) {
 /// Identical / LocalAhead → skip.  NewPath / NoConflict → assemble directly.
 /// Conflict → resolve (LWT or hash-order), write winner, write conflict copy
 /// of the local version when remote wins (Phase 2.7 needed for the reverse).
+///
+/// Returns `Some((path_bytes, del_mtime))` when a remote *deletion* was
+/// assembled so the caller can suppress the resulting watcher echo.
 async fn apply_remote_meta(
     state: &BucketState,
     remote_meta: ObjectMetadata,
     all_peers_lwt_capable: bool,
     remote_device_name: &str,
     remote_short_peer_id: &str,
-) {
+) -> Option<(Vec<u8>, i64)> {
+    use librevault_core::proto::object_metadata::ObjectType;
     let remote_mtime = remote_meta.filetimes.as_ref().map(|ft| ft.mtime).unwrap_or(0);
     tracing::info!(
         "[apply_remote_meta] path={} remote_mtime={remote_mtime} local_head={} lwt_capable={all_peers_lwt_capable}",
@@ -734,7 +763,13 @@ async fn apply_remote_meta(
         }
         ConflictOutcome::NewPath | ConflictOutcome::NoConflict => {
             tracing::info!("[apply_remote_meta] → NewPath/NoConflict, assembling");
+            let is_deletion = remote_meta.r#type == ObjectType::Deleted as i32;
+            let path_bytes = remote_meta.path.clone();
+            let del_mtime = remote_mtime;
             request_or_assemble(state, remote_meta).await;
+            if is_deletion {
+                return Some((path_bytes, del_mtime));
+            }
         }
         ConflictOutcome::Conflict { local_meta, remote_meta: remote } => {
             use librevault_core::indexer::reference::ReferenceMaker;
@@ -763,7 +798,7 @@ async fn apply_remote_meta(
                 Ok(p) => p,
                 Err(_) => {
                     tracing::warn!("apply_remote_meta: invalid path bytes in winner");
-                    return;
+                    return None;
                 }
             };
 
@@ -781,7 +816,13 @@ async fn apply_remote_meta(
                 if let Err(e) = state.assembler.write_conflict_copy(&abs_path, &copy_path).await {
                     tracing::warn!("apply_remote_meta: write conflict copy failed: {e}");
                 }
+                let is_deletion = resolution.winner.r#type == ObjectType::Deleted as i32;
+                let path_bytes = resolution.winner.path.clone();
+                let del_mtime = resolution.winner.filetimes.as_ref().map(|ft| ft.mtime).unwrap_or(0);
                 request_or_assemble(state, resolution.winner).await;
+                if is_deletion {
+                    return Some((path_bytes, del_mtime));
+                }
             } else {
                 // Local version wins. Remote is the loser.
                 // Write the remote loser's content to a conflict-copy path so the
@@ -803,6 +844,7 @@ async fn apply_remote_meta(
             }
         }
     }
+    None
 }
 
 /// Return a human-readable local device name for conflict-copy filenames.
