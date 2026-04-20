@@ -211,6 +211,12 @@ pub async fn spawn_bucket(
     let path_index = Arc::new(PathIndex::new(rdb.clone()));
     let ignorer = ignore::Ignorer::new(&root);
 
+    let enc_key: [u8; 32] = secret
+        .as_ref()
+        .and_then(|s| s.get_symmetric_key().ok())
+        .and_then(|k| k.try_into().ok())
+        .unwrap_or([0u8; 32]);
+
     let open_storage = Arc::new(OpenStorage::new(ms.clone(), dss.clone()));
     let memory_storage = Arc::new(MemoryStorage::new(DEFAULT_MAX_BYTES));
     let chain_storage = Arc::new(ChainStorage::new(vec![
@@ -223,17 +229,12 @@ pub async fn spawn_bucket(
         chain_storage,
         dss.clone(),
         ms.clone(),
+        enc_key,
     ));
     let detector = ConflictDetector::new(snapstore.clone(), objstore.clone());
 
     let (watcher_tx, watcher_rx) = mpsc::channel::<WatcherChange>(256);
     let watcher = spawn_directory_watcher(root.clone(), watcher_tx);
-
-    let enc_key: [u8; 32] = secret
-        .as_ref()
-        .and_then(|s| s.get_symmetric_key().ok())
-        .and_then(|k| k.try_into().ok())
-        .unwrap_or([0u8; 32]);
 
     let (event_tx, event_rx) = mpsc::channel::<IndexingEvent>(256);
     let indexer = spawn_bucket_indexer(pool, ms.clone(), dss.clone(), event_tx, enc_key);
@@ -310,7 +311,9 @@ pub async fn spawn_bucket(
 
     tokio::spawn(run_bucket(cmd_rx, event_rx, state));
 
-    BucketHandle { cmd_tx }
+    let handle = BucketHandle { cmd_tx };
+    handle.reindex_all().await;
+    handle
 }
 
 async fn run_bucket(

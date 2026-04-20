@@ -94,6 +94,7 @@ impl Assembler {
         chunk_provider: Arc<dyn ChunkProvider>,
         dss: Arc<DataStreamStorage>,
         ms: Arc<MaterializedFolder>,
+        encryption_key: [u8; 32],
     ) -> Self {
         Self {
             root,
@@ -101,7 +102,7 @@ impl Assembler {
             chunk_provider,
             dss,
             ms,
-            encryption_key: [0u8; 32],
+            encryption_key,
         }
     }
 
@@ -518,6 +519,7 @@ mod tests {
             provider,
             dss.clone(),
             ms,
+            [0u8; 32],
         );
         (asm, dss, objstore)
     }

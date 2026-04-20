@@ -80,9 +80,20 @@ async fn do_index(wrapped: WrappedIndexingTask, preset: IndexerPreset) -> io::Re
         let path_bytes = PointerPath::from_path(&task.path, &task.root, true)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("{e:?}")))?
             .into_vec();
+        
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos() as i64;
+            
         let object = ObjectMetadata {
             r#type: ObjectType::Deleted as i32,
             path: path_bytes,
+            filetimes: Some(librevault_core::proto::object_metadata::FileTimes {
+                mtime: now,
+                atime: now,
+                crtime: now,
+            }),
             ..Default::default()
         };
         let result =
