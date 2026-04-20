@@ -1,7 +1,7 @@
 //! Daemon configuration types and [`ConfigManager`].
 //!
 //! Configuration is loaded via [Figment]: built-in defaults are merged with
-//! values from `config.toml` in the platform config directory.
+//! values from the given TOML file path.
 //!
 //! [Figment]: https://docs.rs/figment
 
@@ -15,24 +15,18 @@ use std::path::{Path, PathBuf};
 use tracing::debug;
 
 /// One entry in the `[[buckets]]` TOML list.
-///
-/// This is the bootstrap-only seed format (Phase 1.9). On first startup these
-/// entries are imported into `registry.db3` and the TOML key is subsequently
-/// ignored (Phase 4.1).
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct BucketEntry {
     /// Absolute path to the folder being synchronised.
     pub path: PathBuf,
-    /// Folder secret string (e.g. `"A2..."`). Stored but not yet validated at
-    /// config-load time; validation happens when the bucket is spawned (Phase 2).
+    /// Folder secret string (e.g. `"A2..."`).
     pub secret: String,
 }
 
 /// P2P network configuration.
 #[derive(Serialize, Deserialize, Clone)]
 pub struct P2PConfig {
-    /// Socket addresses to listen on.  Defaults to `0.0.0.0:0` and `[::]:0`
-    /// (random port on all interfaces).
+    /// Socket addresses to listen on.  Defaults to `0.0.0.0:0` and `[::]:0`.
     pub bind: Vec<SocketAddr>,
 }
 
@@ -65,12 +59,13 @@ pub struct ConfigManager {
 }
 
 impl ConfigManager {
-    /// Load configuration from `<config_base>/config.toml`, falling back to
+    /// Load configuration from `config_file`, falling back to
     /// [`RootConfig::default`] for any missing keys.
-    pub(crate) fn new(config_base: &Path) -> Result<ConfigManager, Box<dyn Error>> {
-        fs::create_dir_all(config_base)?;
+    pub(crate) fn new(config_file: &Path) -> Result<ConfigManager, Box<dyn Error>> {
+        if let Some(dir) = config_file.parent() {
+            fs::create_dir_all(dir)?;
+        }
 
-        let config_file = config_base.join("config.toml");
         debug!("Reading config file from: {}", config_file.display());
 
         let config = Figment::from(Serialized::defaults(RootConfig::default()))
@@ -83,5 +78,19 @@ impl ConfigManager {
     /// Return a reference to the loaded configuration.
     pub(crate) fn config(&self) -> &RootConfig {
         &self.config
+    }
+
+    /// Return a mutable reference to the loaded configuration.
+    pub(crate) fn config_mut(&mut self) -> &mut RootConfig {
+        &mut self.config
+    }
+
+    /// Serialise the current configuration back to `config_file`.
+    pub(crate) fn save(&self, config_file: &Path) -> Result<(), Box<dyn Error>> {
+        if let Some(dir) = config_file.parent() {
+            fs::create_dir_all(dir)?;
+        }
+        fs::write(config_file, toml::to_string_pretty(&self.config)?)?;
+        Ok(())
     }
 }

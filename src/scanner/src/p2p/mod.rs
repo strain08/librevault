@@ -706,6 +706,27 @@ fn handle_swarm_event(
             handle_gossipsub_event(swarm, state, ev);
         }
 
+        SwarmEvent::Behaviour(NodeBehaviourEvent::Mdns(mdns::Event::Discovered(peers))) => {
+            // Deduplicate by PeerId: each peer may appear on several interfaces in one batch.
+            // We pick the first address and skip the rest once a dial is queued.
+            let mut dialed = HashSet::new();
+            for (peer_id, addr) in peers {
+                swarm.behaviour_mut().kad.add_address(&peer_id, addr.clone());
+                if !swarm.is_connected(&peer_id) && dialed.insert(peer_id) {
+                    info!("mDNS: dialing {peer_id} at {addr}");
+                    if let Err(e) = swarm.dial(addr) {
+                        warn!("mDNS dial error: {e}");
+                    }
+                }
+            }
+        }
+
+        SwarmEvent::Behaviour(NodeBehaviourEvent::Mdns(mdns::Event::Expired(peers))) => {
+            for (peer_id, _) in peers {
+                debug!("mDNS: peer {peer_id} expired");
+            }
+        }
+
         SwarmEvent::Behaviour(other) => {
             debug!("{other:?}");
         }

@@ -8,6 +8,11 @@
 //! | `list-snapshots` | Dump snapshot keys from `.librevault/index.rdb`. |
 //! | `identity generate [--force]` | Create or replace the persistent peer keypair. |
 //! | `identity print-peer-id` | Print the libp2p PeerId from the stored keypair. |
+//! | `add bucket <path>` | Generate a new secret and register a folder. |
+//! | `add key <key> --folder <path>` | Register a folder with an existing secret. |
+//!
+//! The `--config <file>` global flag overrides the default config file location,
+//! which allows simulating multiple independent peers on one machine.
 //!
 //! Global daemon state lives in the platform config directory
 //! (`com.Librevault.Librevault Client`):
@@ -18,7 +23,7 @@
 //! - `index.rdb/` — RocksDB (snapshots, objects, datastreams).
 //! - `state.db3` — SQLite (materialized chunk locations).
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::time::Duration;
 
@@ -34,7 +39,7 @@ use scanner::identity::IdentityKeeper;
 use scanner::p2p::{self, FolderConfig};
 
 mod settings;
-use settings::ConfigManager;
+use settings::{BucketEntry, ConfigManager};
 
 const BANNER: &str = r#"
    __    __ _                                _ __
@@ -47,6 +52,11 @@ const BANNER: &str = r#"
 #[derive(Debug, Parser)]
 #[command(name = "librevault", about = "Librevault peer-to-peer file sync daemon")]
 struct Cli {
+    /// Path to the config file (overrides the default platform config dir location).
+    /// Useful for running multiple independent peers on the same machine.
+    #[arg(long, global = true)]
+    config: Option<PathBuf>,
+
     #[command(subcommand)]
     command: Commands,
 }
@@ -64,6 +74,9 @@ enum Commands {
     /// Manage the persistent libp2p identity keypair.
     #[command(subcommand)]
     Identity(IdentityCmd),
+    /// Add a folder to the sync configuration.
+    #[command(subcommand)]
+    Add(AddCmd),
 }
 
 #[derive(Debug, Subcommand)]
@@ -77,6 +90,23 @@ enum IdentityCmd {
     PrintPeerId,
 }
 
+#[derive(Debug, Subcommand)]
+enum AddCmd {
+    /// Register a folder and generate a new secret key for it.
+    Bucket {
+        /// Path to the folder to synchronise.
+        path: PathBuf,
+    },
+    /// Register a folder using an existing secret key.
+    Key {
+        /// The secret key string (e.g. "A2...").
+        key: String,
+        /// Path to the folder to synchronise.
+        #[arg(short, long)]
+        folder: PathBuf,
+    },
+}
+
 #[tokio::main]
 async fn main() {
     print!("{BANNER}");
@@ -88,19 +118,25 @@ async fn main() {
         .init();
 
     let project_dirs = ProjectDirs::from("com", "Librevault", "Librevault Client").unwrap();
-    let config_dir = project_dirs.config_dir();
-    std::fs::create_dir_all(config_dir).expect("Could not create config directory");
+    let default_config_file = project_dirs.config_dir().join("config.toml");
+    std::fs::create_dir_all(project_dirs.config_dir()).expect("Could not create config directory");
 
     info!("Librevault v{}", env!("CARGO_PKG_VERSION"));
-    info!("Config directory: {:?}", config_dir);
-
-    let identity_path = config_dir.join("identity.bin");
 
     let args = Cli::parse();
+    let config_file = args.config.unwrap_or(default_config_file);
+
+    // Identity lives alongside the config file so each --config path gets its own peer ID.
+    let identity_path = config_file
+        .parent()
+        .unwrap_or(project_dirs.config_dir())
+        .join("identity.bin");
+
+    info!("Config file: {:?}", config_file);
 
     match args.command {
         Commands::Run => {
-            let settings = ConfigManager::new(config_dir).expect("Failed to load config");
+            let settings = ConfigManager::new(&config_file).expect("Failed to load config");
             let cfg = settings.config();
 
             info!("Starting daemon with {} bucket(s)", cfg.buckets.len());
@@ -108,7 +144,6 @@ async fn main() {
             let keeper = IdentityKeeper::new(&identity_path);
             let id_keys = keeper.get();
 
-            // Build folder configs for the P2P layer by parsing each bucket's secret.
             let folder_configs: Vec<FolderConfig> = cfg
                 .buckets
                 .iter()
@@ -189,7 +224,62 @@ async fn main() {
             let keypair = keeper.try_get().unwrap();
             println!("{}", keypair.public().to_peer_id());
         }
+
+        Commands::Add(add_cmd) => {
+            let mut settings = ConfigManager::new(&config_file).expect("Failed to load config");
+            match add_cmd {
+                AddCmd::Bucket { path } => {
+                    let abs_path = make_absolute(&path);
+                    if is_already_registered(settings.config(), &abs_path) {
+                        eprintln!("Already registered: {:?}", abs_path);
+                        std::process::exit(1);
+                    }
+                    let secret = Secret::random();
+                    let secret_str = secret.to_string();
+                    let read_key = secret.derive('B').unwrap().to_string();
+                    settings.config_mut().buckets.push(BucketEntry {
+                        path: abs_path.clone(),
+                        secret: secret_str.clone(),
+                    });
+                    settings.save(&config_file).expect("Failed to save config");
+                    println!("Registered:    {}", abs_path.display());
+                    println!("Read-write key: {secret_str}");
+                    println!("Read-only key:  {read_key}");
+                    println!("Restart the daemon to start syncing.");
+                }
+                AddCmd::Key { key, folder } => {
+                    Secret::from_str(&key).unwrap_or_else(|e| {
+                        eprintln!("Invalid secret key: {e:?}");
+                        std::process::exit(1);
+                    });
+                    let abs_path = make_absolute(&folder);
+                    if is_already_registered(settings.config(), &abs_path) {
+                        eprintln!("Already registered: {:?}", abs_path);
+                        std::process::exit(1);
+                    }
+                    settings.config_mut().buckets.push(BucketEntry {
+                        path: abs_path.clone(),
+                        secret: key,
+                    });
+                    settings.save(&config_file).expect("Failed to save config");
+                    println!("Registered:    {}", abs_path.display());
+                    println!("Restart the daemon to start syncing.");
+                }
+            }
+        }
     }
+}
+
+fn make_absolute(path: &Path) -> PathBuf {
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir().unwrap().join(path)
+    }
+}
+
+fn is_already_registered(config: &settings::RootConfig, path: &Path) -> bool {
+    config.buckets.iter().any(|b| b.path == path)
 }
 
 fn open_index_rdb(path: &Path) -> DB {

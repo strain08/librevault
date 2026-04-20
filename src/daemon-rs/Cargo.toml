@@ -9,6 +9,7 @@ librevault-core = { path = "../librevault-core" }
 scanner = { path = "../scanner" }
 figment = { version = "0.10.6", features = ["toml"] }
 serde = { version = "1", features = ["derive"] }
+toml = "0.8"
 directories = "5.0.0"
 clap = { version = "4.2.4", features = ["derive"] }
 rocksdb = "0.20.1"
