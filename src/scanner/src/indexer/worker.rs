@@ -71,7 +71,7 @@ pub async fn run_indexer_task(wrapped: WrappedIndexingTask, preset: IndexerPrese
 }
 
 async fn do_index(wrapped: WrappedIndexingTask, preset: IndexerPreset) -> io::Result<()> {
-    let WrappedIndexingTask { routing_info, task, ms, dss, read_buffer_bytes } = wrapped;
+    let WrappedIndexingTask { routing_info, task, ms, dss, read_buffer_bytes, enc_key } = wrapped;
     let result_tx = routing_info.result_tx.clone();
 
     // Deletion records don't touch the filesystem — build the ObjectMetadata
@@ -141,21 +141,18 @@ async fn do_index(wrapped: WrappedIndexingTask, preset: IndexerPreset) -> io::Re
                 // content oneof left absent; no chunks or datastreams emitted.
             }
             RawFileContent::Inline(plaintext) => {
-                // Encrypt the whole file as a self-contained blob stored in the
-                // ObjectMetadata record.  Key is a placeholder ([0u8;32]) until
-                // the folder Secret is threaded through in Phase 1.4.
                 let enc_meta = EncryptionMetadata {
                     kid: 0,
                     algorithm: Some(Algorithm::AesGcmSiv(AesGcmSivAlgorithm::initialize())),
                 };
-                let enc_data = EncryptedData::encrypt(&plaintext, &[0u8; 32], enc_meta);
+                let enc_data = EncryptedData::encrypt(&plaintext, &enc_key, enc_meta);
                 object.content = Some(Content::InlineData(enc_data));
             }
             RawFileContent::Chunked(raw_chunks) => {
                 let mut cache = HashMap::with_capacity(raw_chunks.len().max(1));
                 let mut chunk_mds = Vec::with_capacity(raw_chunks.len());
                 for chunk_data in &raw_chunks {
-                    let chunk_md = make_chunk(chunk_data, &ms, &dss, &mut cache).await;
+                    let chunk_md = make_chunk(chunk_data, &enc_key, &ms, &dss, &mut cache).await;
                     chunk_mds.push(chunk_md);
                 }
 
@@ -176,6 +173,7 @@ async fn do_index(wrapped: WrappedIndexingTask, preset: IndexerPreset) -> io::Re
 
 async fn make_chunk(
     chunk: &[u8],
+    enc_key: &[u8; 32],
     ms: &MaterializedFolder,
     dss: &DataStreamStorage,
     cache: &mut HashMap<ReferenceHash, ChunkMetadata>,
@@ -195,12 +193,12 @@ async fn make_chunk(
             }
             None => {
                 debug!("Creating new chunk");
-                ChunkMetadata::compute_from_buf(chunk, &[0; 32], 0)
+                ChunkMetadata::compute_from_buf(chunk, enc_key, 0)
             }
         },
         None => {
             debug!("Creating new chunk");
-            ChunkMetadata::compute_from_buf(chunk, &[0; 32], 0)
+            ChunkMetadata::compute_from_buf(chunk, enc_key, 0)
         }
     };
 

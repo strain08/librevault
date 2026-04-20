@@ -229,8 +229,14 @@ pub async fn spawn_bucket(
     let (watcher_tx, watcher_rx) = mpsc::channel::<WatcherChange>(256);
     let watcher = spawn_directory_watcher(root.clone(), watcher_tx);
 
+    let enc_key: [u8; 32] = secret
+        .as_ref()
+        .and_then(|s| s.get_symmetric_key().ok())
+        .and_then(|k| k.try_into().ok())
+        .unwrap_or([0u8; 32]);
+
     let (event_tx, event_rx) = mpsc::channel::<IndexingEvent>(256);
-    let indexer = spawn_bucket_indexer(pool, ms.clone(), dss.clone(), event_tx);
+    let indexer = spawn_bucket_indexer(pool, ms.clone(), dss.clone(), event_tx, enc_key);
 
     let (cmd_tx, cmd_rx) = mpsc::channel::<BucketCmd>(64);
 
@@ -403,6 +409,13 @@ async fn run_bucket(
                             state.dss.put_chunk_md(chunk);
                         }
 
+                        // Populate the MaterializedFolder SQLite index so OpenStorage
+                        // can serve these chunks to peers via BlockRequest (§2.8).
+                        for object in &objects {
+                            let (_, obj_refh) = object.reference();
+                            state.ms.assume_materialized(&obj_refh).await;
+                        }
+
                         // Sign each object and store it in the SignedMetaStorage, then
                         // announce it to peers via HaveMeta gossipsub.
                         if let (Some(sec), Some(fid), Some(p2p_tx)) = (
@@ -416,7 +429,14 @@ async fn run_bucket(
                                         signature,
                                     };
                                     if let Some(ms) = &state.meta_store {
-                                        ms.put(&path_id_of(object), revision_of(object), &signed_meta);
+                                        let pid = path_id_of(object);
+                                        let rev = revision_of(object);
+                                        ms.put(&pid, rev, &signed_meta);
+                                        tracing::warn!(
+                                            "[meta_store] stored: path_id={} revision={}",
+                                            hex::encode(&pid),
+                                            rev,
+                                        );
                                     }
                                 }
                                 let path_revision = librevault_core::proto::PathRevision {

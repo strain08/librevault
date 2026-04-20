@@ -1385,7 +1385,7 @@ fn on_meta_request(
     let meta_store = match &folder.meta_store {
         Some(s) => s,
         None => {
-            warn!("MetaRequest from {peer} but no meta_store configured for folder {}", hex::encode(folder_id));
+            warn!("on_meta_request: meta_store is None for folder {} — RegisterMetaStore not yet processed?", hex::encode(folder_id));
             return;
         }
     };
@@ -1398,12 +1398,21 @@ fn on_meta_request(
         }
     };
 
+    warn!(
+        "on_meta_request: peer={peer} folder={} path_id={} revision={}",
+        hex::encode(folder_id),
+        hex::encode(&rev.path_id),
+        rev.revision,
+    );
+
     let signed_meta = match meta_store.get(&rev.path_id, rev.revision) {
         Some(sm) => sm,
         None => {
             warn!(
-                "MetaRequest from {peer}: revision {:?} not in store for folder {}",
-                rev, hex::encode(folder_id)
+                "on_meta_request: MISS — path_id={} revision={} not in store for folder {}",
+                hex::encode(&rev.path_id),
+                rev.revision,
+                hex::encode(folder_id),
             );
             return;
         }

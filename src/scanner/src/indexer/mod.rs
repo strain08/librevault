@@ -80,6 +80,9 @@ pub(crate) struct WrappedIndexingTask {
     /// `BufReader` capacity for the blocking file-read pass (P9).
     /// Sourced from `IndexerPool::read_buffer_bytes()`.
     pub(crate) read_buffer_bytes: usize,
+    /// AES-256-GCM-SIV symmetric key for chunk encryption.
+    /// Derived from the folder secret; zero-filled when no secret is configured.
+    pub(crate) enc_key: [u8; 32],
 }
 
 #[derive(Debug)]

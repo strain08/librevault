@@ -75,9 +75,10 @@ pub fn spawn_bucket_indexer(
     ms: Arc<MaterializedFolder>,
     dss: Arc<DataStreamStorage>,
     event_tx: mpsc::Sender<IndexingEvent>,
+    enc_key: [u8; 32],
 ) -> BucketIndexerHandle {
     let (cmd_tx, cmd_rx) = mpsc::channel(256);
-    tokio::spawn(run_bucket_indexer(cmd_rx, pool, ms, dss, event_tx));
+    tokio::spawn(run_bucket_indexer(cmd_rx, pool, ms, dss, event_tx, enc_key));
     BucketIndexerHandle { cmd_tx }
 }
 
@@ -87,6 +88,7 @@ async fn run_bucket_indexer(
     ms: Arc<MaterializedFolder>,
     dss: Arc<DataStreamStorage>,
     event_tx: mpsc::Sender<IndexingEvent>,
+    enc_key: [u8; 32],
 ) {
     let mut groups: Slab<SnapshotTaskGroup> = Default::default();
     let mut groups_a: VecDeque<usize> = Default::default();
@@ -122,6 +124,7 @@ async fn run_bucket_indexer(
                     ms: ms.clone(),
                     dss: dss.clone(),
                     read_buffer_bytes: pool.read_buffer_bytes(),
+                    enc_key,
                 };
 
                 let pool = pool.clone();
