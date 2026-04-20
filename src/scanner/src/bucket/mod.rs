@@ -589,6 +589,11 @@ async fn request_or_assemble(state: &BucketState, meta: ObjectMetadata) {
     use librevault_core::proto::object_metadata::Content;
     use crate::rdb::RocksDBObjectCRUD;
 
+    // Ensure the ObjectMetadata is in objstore so assume_materialized can find it
+    // after assembly.  For locally-indexed files this is done in SnapshotCreated;
+    // for remote objects we must store it here before triggering assembly.
+    state.objstore.put_entity(&meta);
+
     match &meta.content {
         Some(Content::StreamRef(stream_ref)) => {
             // Chunked file — resolve chunk metadata and decide where to route.

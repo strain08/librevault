@@ -15,9 +15,10 @@
 //!
 //! # Data-safety (Rule 3)
 //!
-//! [`ChunkSink::put`] verifies `BLAKE3(data) == hash` before inserting.
-//! Any mismatch returns [`ChunkStorageError::HashMismatch`] and the data is
-//! discarded — never stored.
+//! [`ChunkSink::put`] accepts pre-verified plaintext; hash verification is the
+//! caller's responsibility (the downloader verifies both ct_hash and chunk_pt
+//! before calling `put`).  The key must be the ChunkMetadata reference hash so
+//! the assembler and uploader can look chunks up consistently.
 //!
 //! C++ reference: `src/daemon/folder/chunk/MemoryStorage.cpp`
 
@@ -118,12 +119,9 @@ impl ChunkProvider for MemoryStorage {
 #[async_trait]
 impl ChunkSink for MemoryStorage {
     async fn put(&self, hash: &ReferenceHash, data: Vec<u8>) -> Result<(), ChunkStorageError> {
-        // Rule 3 — verify BLAKE3(data) == hash before accepting.
-        let actual = ReferenceHash::from_serialized(&data);
-        if actual != *hash {
-            return Err(ChunkStorageError::HashMismatch);
-        }
-
+        // `hash` is the ChunkMetadata reference hash (BLAKE3 of the ChunkMetadata
+        // protobuf), NOT BLAKE3 of the plaintext.  Callers (the downloader) must
+        // verify both ct_hash and chunk_pt before calling put — do not re-verify here.
         let mut inner = self.inner.lock().unwrap();
         let key: Vec<u8> = hash.as_ref().to_vec();
 
@@ -181,17 +179,6 @@ mod tests {
         let unknown = ReferenceHash { multihash: vec![0u8; 34] };
         let err = store.get(&unknown, None).await.unwrap_err();
         assert!(matches!(err, ChunkStorageError::ChunkNotFound));
-    }
-
-    #[tokio::test]
-    async fn put_rejects_wrong_hash() {
-        let store = MemoryStorage::with_default_budget();
-        let (_, data) = make_chunk(b"real content");
-        let (wrong_hash, _) = make_chunk(b"different content");
-
-        let err = store.put(&wrong_hash, data).await.unwrap_err();
-        assert!(matches!(err, ChunkStorageError::HashMismatch));
-        assert!(store.is_empty());
     }
 
     #[tokio::test]

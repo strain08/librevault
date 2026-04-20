@@ -35,7 +35,7 @@ use std::time::{Duration, Instant};
 
 use libp2p::PeerId;
 use librevault_core::encryption::EncryptedDataExt;
-use librevault_core::indexer::reference::ReferenceExt;
+use librevault_core::indexer::reference::{ReferenceExt, ReferenceMaker};
 use librevault_core::proto::object_metadata::Content;
 use librevault_core::proto::{ChunkMetadata, EncryptedData, ObjectMetadata, ReferenceHash};
 use librevault_core::secret::Secret;
@@ -362,8 +362,11 @@ impl DownloaderState {
             return;
         }
 
-        // — Store in MemoryStorage —————————————————————————————————————————
-        if let Err(e) = self.memory_storage.put(&expected_pt, plaintext).await {
+        // — Store in MemoryStorage keyed by chunk_md_refh ————————————————
+        // The assembler (and OpenStorage) look up chunks by ChunkMetadata reference
+        // hash, so we must use that as the key rather than expected_pt (chunk_pt).
+        let (_, chunk_md_refh) = cm.reference();
+        if let Err(e) = self.memory_storage.put(&chunk_md_refh, plaintext).await {
             warn!("BlockReceived: MemoryStorage put failed for {}: {e}", hex::encode(&ct_hash));
             self.requeue(&peer_id, &ct_hash);
             return;
