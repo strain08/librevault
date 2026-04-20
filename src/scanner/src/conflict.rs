@@ -128,6 +128,11 @@ impl ConflictDetector {
             return ConflictOutcome::Identical;
         }
 
+        if local_latest.content.is_some() && local_latest.content == remote_meta.content {
+            debug!("[conflict::detect] path={path_hex} → Identical content");
+            return ConflictOutcome::Identical;
+        }
+
         let local_history = self.history_refs_for_path(local_head, path);
         if local_history.contains(&remote_ref) {
             debug!("[conflict::detect] path={path_hex} → LocalAhead (remote ref in local history)");

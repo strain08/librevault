@@ -150,6 +150,7 @@ async fn main() {
                 .filter_map(|entry| {
                     Secret::from_str(&entry.secret)
                         .map(|secret| FolderConfig {
+                            root_path: entry.path.clone(),
                             secret,
                             meta_store: None,
                             dss: None,

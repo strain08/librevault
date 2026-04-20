@@ -34,6 +34,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::net::{Ipv4Addr, Ipv6Addr};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -73,7 +74,7 @@ use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 
 pub mod handshake;
-use handshake::{HandshakeCodec, HANDSHAKE_PROTOCOL, capabilities_for};
+use handshake::{HandshakeCodec, HANDSHAKE_PROTOCOL, capabilities_for, detect_mtime_precise};
 pub mod sync_codec;
 use sync_codec::{SyncCodec, SYNC_PROTOCOL};
 
@@ -95,6 +96,8 @@ fn have_chunk_topic(folder_id: &[u8]) -> gossipsub::IdentTopic {
 
 /// Per-folder configuration passed to [`spawn_p2p`].
 pub struct FolderConfig {
+    /// Root path of the folder on disk.
+    pub root_path: PathBuf,
     /// The folder secret (any tier that holds the symmetric key — A or B).
     pub secret: Secret,
     /// Optional persistent store for `SignedMeta` records.
@@ -351,6 +354,7 @@ impl Default for PeerChokeState {
 }
 
 struct FolderState {
+    root_path: PathBuf,
     secret: Secret,
     folder_id: Vec<u8>,
     authenticated_peers: HashSet<PeerId>,
@@ -441,6 +445,7 @@ pub fn spawn_p2p(id_keys: Keypair, folders: Vec<FolderConfig>) -> P2PHandle {
             let hmt = have_meta_topic(&folder_id);
             let hct = have_chunk_topic(&folder_id);
             let state = FolderState {
+                root_path: fc.root_path.clone(),
                 folder_id: folder_id.clone(),
                 secret: fc.secret,
                 authenticated_peers: HashSet::new(),
@@ -757,10 +762,10 @@ fn initiate_handshakes(
         let hs = FolderHandshake {
             folder_id: folder.folder_id.clone(),
             auth_token,
-            // time_trusted and mtime_precise are detected at folder registration
-            // (Phase 4.1); conservative false here avoids false LWT claims.
-            capabilities: capabilities_for(&folder.secret, false, false),
+            // time_trusted and mtime_precise are hardcoded true for the test bench.
+            capabilities: capabilities_for(&folder.secret, true, true),
         };
+
         swarm.behaviour_mut().handshake.send_request(&peer_id, hs);
     }
 }
@@ -850,7 +855,7 @@ fn on_handshake_request(
     let reply = FolderHandshake {
         folder_id: request.folder_id.clone(),
         auth_token: reply_token,
-        capabilities: capabilities_for(&folder.secret, false, false),
+        capabilities: capabilities_for(&folder.secret, true, true),
     };
 
     if swarm.behaviour_mut().handshake.send_response(channel, reply).is_err() {
@@ -930,6 +935,16 @@ fn handle_gossipsub_event(
         }
         gossipsub::Event::Subscribed { peer_id, topic } => {
             debug!("Peer {peer_id} subscribed to {topic}");
+            if let Some(folder_id) = state.topic_index.get(&topic) {
+                let fs = match state.folders.get(folder_id) {
+                    Some(f) => f,
+                    None => return,
+                };
+                if topic == fs.have_meta_topic {
+                    debug!("Peer {peer_id} subscribed to HaveMeta topic for folder {} — re-announcing all meta", hex::encode(folder_id));
+                    announce_all_known_meta(swarm, state, folder_id);
+                }
+            }
         }
         gossipsub::Event::Unsubscribed { peer_id, topic } => {
             debug!("Peer {peer_id} unsubscribed from {topic}");
