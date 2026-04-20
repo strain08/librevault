@@ -285,7 +285,7 @@ impl NodeBehaviour {
 
         let gossipsub = {
             let config = gossipsub::ConfigBuilder::default()
-                .heartbeat_interval(Duration::from_secs(60))
+                .heartbeat_interval(Duration::from_secs(1))
                 .validation_mode(gossipsub::ValidationMode::Strict)
                 .build()
                 .expect("invalid gossipsub config");
@@ -784,7 +784,7 @@ fn handle_handshake_event(
             message: request_response::Message::Response { response, .. },
             ..
         } => {
-            on_handshake_response(state, peer, response);
+            on_handshake_response(swarm, state, peer, response);
         }
 
         request_response::Event::OutboundFailure { peer, error, .. } => {
@@ -866,10 +866,18 @@ fn on_handshake_request(
         hex::encode(&request.folder_id),
         request.capabilities
     );
+
+    // Re-announce our full state so a late-joining peer can catch up.
+    announce_all_known_meta(swarm, state, &request.folder_id);
 }
 
 /// Verify the handshake reply received by the initiator.
-fn on_handshake_response(state: &mut SwarmState, peer: PeerId, response: FolderHandshake) {
+fn on_handshake_response(
+    swarm: &mut libp2p::Swarm<NodeBehaviour>,
+    state: &mut SwarmState,
+    peer: PeerId,
+    response: FolderHandshake,
+) {
     let folder = match state.folders.get_mut(response.folder_id.as_slice()) {
         Some(f) => f,
         None => {
@@ -895,14 +903,18 @@ fn on_handshake_response(state: &mut SwarmState, peer: PeerId, response: FolderH
         return;
     }
 
+    let folder_id = response.folder_id.clone();
     folder.peer_caps.insert(peer, response.capabilities);
     folder.authenticated_peers.insert(peer);
     folder.peer_choke.entry(peer).or_default();
     info!(
         "Peer {peer} admitted to folder {} (initiator) caps={:#x}",
-        hex::encode(&response.folder_id),
+        hex::encode(&folder_id),
         response.capabilities
     );
+
+    // Re-announce our full state so a late-joining peer can catch up.
+    announce_all_known_meta(swarm, state, &folder_id);
 }
 
 // ── Gossipsub event handler (§2.4 / §2.5) ────────────────────────────────────
@@ -1057,6 +1069,26 @@ fn on_have_meta(
 }
 
 // ── Gossipsub publish helpers (§2.4) ─────────────────────────────────────────
+
+/// Publish gossipsub `HaveMeta` for every entry in the folder's `meta_store`.
+///
+/// Called right after a peer is admitted so it can catch up with files that
+/// were indexed before the connection was established.  With the 1-second
+/// gossipsub heartbeat the new peer joins our mesh within ~1 s and will
+/// receive these announcements via IHAVE/IWANT within ~2 s.
+fn announce_all_known_meta(
+    swarm: &mut libp2p::Swarm<NodeBehaviour>,
+    state: &SwarmState,
+    folder_id: &[u8],
+) {
+    let meta_store = match state.folders.get(folder_id).and_then(|f| f.meta_store.as_ref()) {
+        Some(s) => s.clone(),
+        None => return,
+    };
+    for path_revision in meta_store.get_all_revisions() {
+        publish_have_meta(swarm, state, folder_id, path_revision, vec![]);
+    }
+}
 
 fn publish_have_meta(
     swarm: &mut libp2p::Swarm<NodeBehaviour>,

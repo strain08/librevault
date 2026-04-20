@@ -521,7 +521,22 @@ async fn process_ready_change(path: &PathBuf, kind: WatcherChangeKind, is_dir: b
 
     match kind {
         WatcherChangeKind::Modified => {
-            // Only regular files produce chunks; skip directories.
+            if path.is_dir() {
+                // Index a directory only once (on first appearance) so it is tracked
+                // in path_index and its future deletion can be propagated.  Subsequent
+                // mtime bumps caused by files created inside are intentionally ignored.
+                let Ok(pp) = PointerPath::from_path(path, &state.root, true) else { return };
+                if state.path_index.get_mtime(&pp.into_vec()).await.is_none() {
+                    let _ = state.indexer.cmd_tx.send(IndexingTask {
+                        kind: IndexingTaskKind::Index,
+                        policy,
+                        root: state.root.clone(),
+                        path: path.clone(),
+                    }).await;
+                }
+                return;
+            }
+
             if !path.is_file() {
                 return;
             }

@@ -46,6 +46,33 @@ impl SignedMetaStorage {
         let bytes = signed_meta.encode_to_vec();
         let _ = self.db.put(Self::key(path_id, revision), bytes);
     }
+
+    /// Iterate all stored `(path_id, revision)` pairs.
+    ///
+    /// Used after a peer handshake to re-announce our full state so a peer that
+    /// connected after our initial `HaveMeta` broadcasts can catch up.
+    pub fn get_all_revisions(&self) -> Vec<librevault_core::proto::PathRevision> {
+        use librevault_core::proto::PathRevision;
+        let prefix = Self::PREFIX;
+        // key layout: PREFIX (19 B) + path_id (32 B SHA3-256) + revision (8 B big-endian i64)
+        let path_id_len = 32usize;
+        let revision_len = 8usize;
+        let suffix_len = path_id_len + revision_len;
+
+        self.db
+            .prefix_iterator(prefix)
+            .filter_map(|item| {
+                let (key, _) = item.ok()?;
+                let key = key.as_ref();
+                if !key.starts_with(prefix) { return None; }
+                let data = &key[prefix.len()..];
+                if data.len() != suffix_len { return None; }
+                let path_id = data[..path_id_len].to_vec();
+                let revision = i64::from_be_bytes(data[path_id_len..].try_into().ok()?);
+                Some(PathRevision { path_id, revision })
+            })
+            .collect()
+    }
 }
 
 /// Compute `path_id = SHA3-256(meta.path)` for use in [`PathRevision`](librevault_core::proto::PathRevision).

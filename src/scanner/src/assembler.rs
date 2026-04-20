@@ -115,8 +115,9 @@ impl Assembler {
             self.assemble_file(object).await
         } else if object.r#type == ObjectType::Directory as i32 {
             self.assemble_directory(object).await
+        } else if object.r#type == ObjectType::Deleted as i32 {
+            self.assemble_deletion(object).await
         } else {
-            // DELETED and SYMLINK: no write action in Phase 1.
             Ok(())
         }
     }
@@ -374,6 +375,23 @@ impl Assembler {
             return Err(io_err(conflict_copy_dest, e));
         }
         debug!("Wrote conflict copy: {conflict_copy_dest:?}");
+        Ok(())
+    }
+
+    // ── Deletion ──────────────────────────────────────────────────────────────
+
+    /// Apply a remote deletion: archive the local file/directory, removing it
+    /// from the sync folder.  If the path is already gone, this is a no-op.
+    async fn assemble_deletion(&self, object: &ObjectMetadata) -> Result<(), AssemblerError> {
+        let rel_path = PointerPath::from(object.path.clone());
+        let abs_path = rel_path
+            .as_path(Some(&self.root))
+            .map_err(|_| AssemblerError::InvalidPath)?;
+
+        // archive() is a no-op when the path does not exist, and moves files/dirs
+        // to trash (via fs::rename) when it does — satisfying Rule 1.
+        self.archiver.archive(&abs_path)?;
+        debug!("Applied deletion: {abs_path:?}");
         Ok(())
     }
 
