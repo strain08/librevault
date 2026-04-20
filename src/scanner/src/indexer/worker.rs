@@ -81,11 +81,15 @@ async fn do_index(wrapped: WrappedIndexingTask, preset: IndexerPreset) -> io::Re
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("{e:?}")))?
             .into_vec();
         
-        let now = std::time::SystemTime::now()
+        let mut now = std::time::SystemTime::now()
             .duration_since(std::time::SystemTime::UNIX_EPOCH)
             .unwrap()
             .as_nanos() as i64;
             
+        if now < task.min_revision {
+            now = task.min_revision;
+        }
+
         let object = ObjectMetadata {
             r#type: ObjectType::Deleted as i32,
             path: path_bytes,
@@ -104,6 +108,13 @@ async fn do_index(wrapped: WrappedIndexingTask, preset: IndexerPreset) -> io::Re
 
     let mut object = ObjectMetadata::from_path(&task.path, &task.root, true)
         .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("{e:?}")))?;
+
+    // Ensure mtime is monotonic (P4).
+    if let Some(ft) = &mut object.filetimes {
+        if ft.mtime < task.min_revision {
+            ft.mtime = task.min_revision;
+        }
+    }
 
     let mut chunks = vec![];
     let mut datastreams = Vec::with_capacity(1);

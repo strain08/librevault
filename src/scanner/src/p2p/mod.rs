@@ -1046,10 +1046,11 @@ fn on_have_meta(
         }
     };
 
-    debug!(
-        "HaveMeta from {source} for folder {} — revision {:?} bitfield {} bytes",
+    info!(
+        "[p2p] Received HaveMeta from {source} for folder {} — path_id={} revision={} bitfield {} bytes",
         hex::encode(folder_id),
-        rev,
+        hex::encode(&rev.path_id),
+        rev.revision,
         hm.bitfield.len(),
     );
 
@@ -1064,7 +1065,11 @@ fn on_have_meta(
     };
 
     if meta_store.has(&rev.path_id, rev.revision) {
-        debug!("Already have revision {:?} — skipping MetaRequest", rev);
+        info!(
+            "[p2p] Already have revision path_id={} revision={} — skipping MetaRequest",
+            hex::encode(&rev.path_id),
+            rev.revision
+        );
         return;
     }
 
@@ -1080,7 +1085,7 @@ fn on_have_meta(
     };
 
     swarm.behaviour_mut().sync.send_request(&request_target, request);
-    debug!("Sent MetaRequest for revision {:?} to {request_target}", rev);
+    info!("[p2p] Sent MetaRequest for revision {:?} to {request_target}", rev);
 }
 
 // ── Gossipsub publish helpers (§2.4) ─────────────────────────────────────────
@@ -1119,6 +1124,12 @@ fn publish_have_meta(
             return;
         }
     };
+    info!(
+        "[p2p] Publishing HaveMeta for folder {} path_id={} revision={}",
+        hex::encode(folder_id),
+        hex::encode(&path_revision.path_id),
+        path_revision.revision,
+    );
     let topic = folder.have_meta_topic.clone();
     let data = PubSubMessage {
         message: Some(pub_sub_message::Message::HaveMeta(HaveMeta {

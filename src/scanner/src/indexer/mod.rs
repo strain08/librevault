@@ -55,6 +55,8 @@ pub struct IndexingTask {
     pub path: PathBuf,
     /// Bucket root; used to compute the relative [`PointerPath`](librevault_core::path::PointerPath).
     pub root: PathBuf,
+    /// Ensure the produced [`ObjectMetadata`] has revision >= this value (P4).
+    pub min_revision: i64,
 }
 
 pub(crate) struct IndexingTaskRoutingInfo {

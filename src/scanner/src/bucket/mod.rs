@@ -351,6 +351,7 @@ async fn run_bucket(
                                 policy: Policy::Orphan,
                                 root: state.root.clone(),
                                 path,
+                                min_revision: 0,
                             }).await;
                         }
                     }
@@ -391,6 +392,12 @@ async fn run_bucket(
 
                         state.snapstore.put_entity(&snapshot);
                         for object in &objects {
+                            info!(
+                                "[bucket] Snapshot includes object: path={:?} type={:?} mtime={}",
+                                hex::encode(&object.path),
+                                object.r#type,
+                                object.filetimes.as_ref().map(|ft| ft.mtime).unwrap_or(0),
+                            );
                             state.objstore.put_entity(object);
 
                             // Update path index: deletions remove the entry,
@@ -484,6 +491,8 @@ async fn run_bucket(
                     }
                 }
 
+                info!("[bucket] Watcher event: {:?} {:?} (is_dir={})", change.kind, change.path, change.is_dir);
+
                 // Insert or refresh the debounce entry.  If a delete arrives
                 // after a modify (or vice-versa) the last event wins — the
                 // flush will act on the most recent intent.
@@ -504,6 +513,7 @@ async fn run_bucket(
 
                 for (path, kind, is_dir) in ready {
                     pending.remove(&path);
+                    info!("[bucket] Debounce ready: {:?} {:?} (is_dir={})", kind, path, is_dir);
                     process_ready_change(&path, kind, is_dir, &mut state).await;
                 }
             }
@@ -514,6 +524,7 @@ async fn run_bucket(
 /// Act on a debounced filesystem change: mtime-check, then submit to the indexer.
 async fn process_ready_change(path: &PathBuf, kind: WatcherChangeKind, is_dir: bool, state: &mut BucketState) {
     if state.ignorer.is_ignored(path, is_dir) {
+        info!("[bucket] Ignoring change for {:?}", path);
         return;
     }
 
@@ -528,49 +539,72 @@ async fn process_ready_change(path: &PathBuf, kind: WatcherChangeKind, is_dir: b
                 // Index a directory only once (on first appearance) so it is tracked
                 // in path_index and its future deletion can be propagated.  Subsequent
                 // mtime bumps caused by files created inside are intentionally ignored.
-                let Ok(pp) = PointerPath::from_path(path, &state.root, true) else { return };
+                let Ok(pp) = PointerPath::from_path(path, &state.root, true) else {
+                    info!("[bucket] PointerPath failed for dir {:?}", path);
+                    return;
+                };
                 if state.path_index.get_mtime(&pp.into_vec()).await.is_none() {
+                    info!("[bucket] Submitting directory for indexing: {:?}", path);
                     let _ = state.indexer.cmd_tx.send(IndexingTask {
                         kind: IndexingTaskKind::Index,
                         policy,
                         root: state.root.clone(),
                         path: path.clone(),
+                        min_revision: 0,
                     }).await;
+                } else {
+                    info!("[bucket] Directory already indexed, skipping: {:?}", path);
                 }
                 return;
             }
 
             if !path.is_file() {
+                info!("[bucket] Modified, but not a file/dir, skipping: {:?}", path);
                 return;
             }
 
             // P4 — mtime check: skip if the file hasn't changed since the last snapshot.
             if mtime_unchanged(path, &state.root, &state.path_index).await {
+                info!("[bucket] Mtime unchanged, skipping: {:?}", path);
                 return;
             }
 
+            let Ok(pp) = PointerPath::from_path(path, &state.root, true) else {
+                info!("[bucket] PointerPath failed for file {:?}", path);
+                return;
+            };
+
+            info!("[bucket] Submitting file for indexing: {:?}", path);
+            let last_revision = state.path_index.get_mtime(&pp.into_vec()).await.unwrap_or(0);
             let _ = state.indexer.cmd_tx.send(IndexingTask {
                 kind: IndexingTaskKind::Index,
                 policy,
                 root: state.root.clone(),
                 path: path.clone(),
+                min_revision: last_revision + 1,
             }).await;
         }
 
         WatcherChangeKind::Deleted => {
             // Only emit a deletion record if the path was previously indexed.
             // (Avoids noisy records for temp files that were never indexed.)
-            let Ok(pp) = PointerPath::from_path(path, &state.root, true) else { return };
-            let known = state.path_index.get_mtime(&pp.into_vec()).await.is_some();
-            if !known {
+            let Ok(pp) = PointerPath::from_path(path, &state.root, true) else {
+                info!("[bucket] PointerPath failed for deleted {:?}", path);
+                return;
+            };
+            let last_revision = state.path_index.get_mtime(&pp.into_vec()).await;
+            if last_revision.is_none() {
+                info!("[bucket] Deleted but not known, skipping: {:?}", path);
                 return;
             }
 
+            info!("[bucket] Submitting deletion for indexing: {:?}", path);
             let _ = state.indexer.cmd_tx.send(IndexingTask {
                 kind: IndexingTaskKind::Delete,
                 policy,
                 root: state.root.clone(),
                 path: path.clone(),
+                min_revision: last_revision.unwrap() + 1,
             }).await;
         }
     }
