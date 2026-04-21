@@ -72,7 +72,12 @@ pub fn spawn_directory_watcher(
                 })
                 .collect(),
 
-            EventKind::Modify(ModifyKind::Data(_)) => ev
+            // `ModifyKind::Data` is emitted on Linux/macOS where inotify/FSEvents
+            // distinguish data writes from metadata changes.  On Windows,
+            // `ReadDirectoryChangesW` maps most changes to `ModifyKind::Any`, so
+            // we treat that as a potential content change too — the mtime check in
+            // the bucket filters spurious no-ops.
+            EventKind::Modify(ModifyKind::Data(_)) | EventKind::Modify(ModifyKind::Any) => ev
                 .paths
                 .iter()
                 .map(|p| WatcherChange {
