@@ -2,8 +2,8 @@
 
 use crate::encryption::{EncryptedDataExt, Initialize};
 use crate::indexer::reference::{ReferenceExt, ReferenceMaker};
-use crate::proto::encryption_metadata::{AesGcmSivAlgorithm, Algorithm};
-use crate::proto::{ChunkMetadata, EncryptedData, EncryptionMetadata, ReferenceHash};
+use crate::proto::meta::encryption_metadata::{AesGcmSivAlgorithm, Algorithm};
+use crate::proto::meta::{ChunkMetadata, EncryptedData, EncryptionMetadata, ReferenceHash};
 use tracing::debug;
 
 impl ReferenceMaker for ChunkMetadata {}

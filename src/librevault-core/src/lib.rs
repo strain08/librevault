@@ -20,7 +20,7 @@ pub mod path;
 pub mod secret;
 
 pub mod proto {
-    pub use self::meta::*;
+    pub use self::meta::v2::*;
     pub mod meta {
         pub use self::v2::*;
         pub mod v2 {

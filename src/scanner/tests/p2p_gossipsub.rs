@@ -15,6 +15,7 @@ use tokio::time::{sleep, timeout};
 fn make_node(secret: &Secret) -> scanner::p2p::P2PHandle {
     let keypair = Keypair::generate_ed25519();
     spawn_p2p(keypair, vec![FolderConfig {
+        root_path: Default::default(),
         secret: secret.clone(),
         meta_store: None,
         dss: None,

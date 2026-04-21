@@ -34,7 +34,7 @@ impl IndexerPool {
 
     /// Acquire a concurrency slot and run the task. Intended to be called from
     /// inside a `tokio::spawn` so the caller is not blocked.
-    pub async fn run(&self, task: WrappedIndexingTask) {
+    pub(crate) async fn run(&self, task: WrappedIndexingTask) {
         let _permit = self.semaphore.acquire().await.unwrap();
         run_indexer_task(task, self.preset).await;
     }

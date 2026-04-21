@@ -11,7 +11,7 @@
 //! [`EncryptionMetadata`] embedded in each [`EncryptedData`] message, so
 //! decryption is self-contained.
 
-use crate::proto::encryption_metadata::{AesGcmSivAlgorithm, Algorithm};
+use crate::proto::meta::encryption_metadata::{AesGcmSivAlgorithm, Algorithm};
 use crate::proto::meta::{EncryptedData, EncryptionMetadata};
 use aes_gcm_siv::aead::Aead;
 use aes_gcm_siv::{Aes256GcmSiv, Key, KeyInit, Nonce};

@@ -53,7 +53,7 @@ enum RawFileContent {
 /// Entry point called by `IndexerPool::run`.
 ///
 /// Wraps [`do_index`] with a tracing span and logs warnings on failure.
-pub async fn run_indexer_task(wrapped: WrappedIndexingTask, preset: IndexerPreset) {
+pub(crate) async fn run_indexer_task(wrapped: WrappedIndexingTask, preset: IndexerPreset) {
     let span = span!(
         Level::INFO,
         "IndexerWorker",

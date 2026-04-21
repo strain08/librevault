@@ -66,7 +66,7 @@ async fn run_indexer(
 
     let pool = Arc::new(IndexerPool::new(IndexerPreset::Speed));
     let (event_tx, mut event_rx) = mpsc::channel::<IndexingEvent>(64);
-    let indexer = spawn_bucket_indexer(pool, ms.clone(), dss.clone(), event_tx);
+    let indexer = spawn_bucket_indexer(pool, ms.clone(), dss.clone(), event_tx, [0u8; 32]);
 
     // Submit a task for every path visible to MaterializedFolder.
     let paths = ms.list_dirty_paths();
@@ -79,6 +79,7 @@ async fn run_indexer(
                 policy: Policy::Orphan,
                 root: sync_dir.to_path_buf(),
                 path,
+                min_revision: 0,
             })
             .await
             .unwrap();

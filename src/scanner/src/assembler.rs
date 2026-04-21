@@ -476,7 +476,6 @@ mod tests {
 
     use super::*;
     use crate::archive::ArchivePolicy;
-    use crate::chunkstorage::ChunkSink;
     use crate::object_storage::ObjectMetadataStorage;
 
     // ── Test infrastructure ───────────────────────────────────────────────────

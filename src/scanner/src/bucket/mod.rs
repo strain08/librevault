@@ -128,6 +128,7 @@ impl BucketHandle {
 }
 
 struct BucketState {
+    #[allow(dead_code)]
     archiver: Arc<Archiver>,
     snapstore: Arc<SnapshotStorage>,
     dss: Arc<DataStreamStorage>,

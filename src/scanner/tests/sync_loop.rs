@@ -142,11 +142,11 @@ async fn two_node_full_sync() {
     // Spawn P2P nodes (FolderConfig with meta_store:None — the bucket registers it).
     let node_a = spawn_p2p(
         Keypair::generate_ed25519(),
-        vec![FolderConfig { secret: secret.clone(), meta_store: None, dss: None, chunk_store: None }],
+        vec![FolderConfig { root_path: Default::default(), secret: secret.clone(), meta_store: None, dss: None, chunk_store: None }],
     );
     let node_b = spawn_p2p(
         Keypair::generate_ed25519(),
-        vec![FolderConfig { secret: secret.clone(), meta_store: None, dss: None, chunk_store: None }],
+        vec![FolderConfig { root_path: Default::default(), secret: secret.clone(), meta_store: None, dss: None, chunk_store: None }],
     );
 
     // Spawn buckets (Speed preset so tests finish quickly).
@@ -240,11 +240,11 @@ async fn conflict_copy_created_on_concurrent_edit() {
     // Spawn P2P and buckets — NOT yet connected to each other.
     let node_a = spawn_p2p(
         Keypair::generate_ed25519(),
-        vec![FolderConfig { secret: secret.clone(), meta_store: None, dss: None, chunk_store: None }],
+        vec![FolderConfig { root_path: Default::default(), secret: secret.clone(), meta_store: None, dss: None, chunk_store: None }],
     );
     let node_b = spawn_p2p(
         Keypair::generate_ed25519(),
-        vec![FolderConfig { secret: secret.clone(), meta_store: None, dss: None, chunk_store: None }],
+        vec![FolderConfig { root_path: Default::default(), secret: secret.clone(), meta_store: None, dss: None, chunk_store: None }],
     );
 
     let cfg = BucketConfig { indexer_preset: IndexerPreset::Speed, ..Default::default() };

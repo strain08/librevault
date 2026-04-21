@@ -26,7 +26,6 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
 
 use async_trait::async_trait;
-use librevault_core::indexer::reference::ReferenceExt;
 use librevault_core::proto::ReferenceHash;
 
 use crate::chunkstorage::{ChunkLocationHint, ChunkProvider, ChunkSink, ChunkStorageError, QueryResult};

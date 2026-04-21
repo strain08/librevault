@@ -71,6 +71,7 @@ async fn meta_sync_two_nodes() {
     let node_a = spawn_p2p(
         Keypair::generate_ed25519(),
         vec![FolderConfig {
+            root_path: Default::default(),
             secret: secret.clone(),
             meta_store: Some(store_a.clone()),
             dss: None,
@@ -80,6 +81,7 @@ async fn meta_sync_two_nodes() {
     let node_b = spawn_p2p(
         Keypair::generate_ed25519(),
         vec![FolderConfig {
+            root_path: Default::default(),
             secret: secret.clone(),
             meta_store: Some(store_b.clone()),
             dss: None,
@@ -175,6 +177,7 @@ async fn no_request_when_already_have_revision() {
     let node_a = spawn_p2p(
         Keypair::generate_ed25519(),
         vec![FolderConfig {
+            root_path: Default::default(),
             secret: secret.clone(),
             meta_store: Some(store_a),
             dss: None,
@@ -184,6 +187,7 @@ async fn no_request_when_already_have_revision() {
     let node_b = spawn_p2p(
         Keypair::generate_ed25519(),
         vec![FolderConfig {
+            root_path: Default::default(),
             secret: secret.clone(),
             meta_store: Some(store_b.clone()),
             dss: None,

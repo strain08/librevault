@@ -241,11 +241,11 @@ async fn choke_signal_propagates_to_downloader() {
 
     let node_a = spawn_p2p(
         Keypair::generate_ed25519(),
-        vec![FolderConfig { secret: secret.clone(), meta_store: None, dss: None, chunk_store: None }],
+        vec![FolderConfig { root_path: Default::default(), secret: secret.clone(), meta_store: None, dss: None, chunk_store: None }],
     );
     let node_b = spawn_p2p(
         Keypair::generate_ed25519(),
-        vec![FolderConfig { secret: secret.clone(), meta_store: None, dss: None, chunk_store: None }],
+        vec![FolderConfig { root_path: Default::default(), secret: secret.clone(), meta_store: None, dss: None, chunk_store: None }],
     );
 
     // Register a fake downloader on Node B so choke signals are forwarded.
@@ -305,11 +305,11 @@ async fn unchoke_signal_propagates_to_downloader() {
 
     let node_a = spawn_p2p(
         Keypair::generate_ed25519(),
-        vec![FolderConfig { secret: secret.clone(), meta_store: None, dss: None, chunk_store: None }],
+        vec![FolderConfig { root_path: Default::default(), secret: secret.clone(), meta_store: None, dss: None, chunk_store: None }],
     );
     let node_b = spawn_p2p(
         Keypair::generate_ed25519(),
-        vec![FolderConfig { secret: secret.clone(), meta_store: None, dss: None, chunk_store: None }],
+        vec![FolderConfig { root_path: Default::default(), secret: secret.clone(), meta_store: None, dss: None, chunk_store: None }],
     );
 
     let (dl_tx, mut dl_rx) = mpsc::channel::<DownloaderCmd>(16);

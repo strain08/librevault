@@ -27,6 +27,7 @@ use libp2p::PeerId;
 use librevault_core::chunk::ChunkProvider;
 use librevault_core::encryption::EncryptedDataExt;
 use librevault_core::indexer::chunk_metadata::ChunkMetadataIndexer;
+use librevault_core::indexer::reference::ReferenceMaker;
 use librevault_core::proto::object_metadata::{Content, ObjectType};
 use librevault_core::proto::{ChunkMetadata, EncryptedData, ObjectMetadata, ReferenceHash};
 use librevault_core::secret::Secret;
@@ -154,8 +155,10 @@ async fn downloader_decrypt_and_store_chunk() {
     );
 
     // Verify the plaintext is now in MemoryStorage.
-    let pt_hash = cm.chunk_pt.expect("chunk_pt must be set");
-    let result = ChunkProvider::get(mem.as_ref(), &pt_hash, None)
+    // The downloader stores chunks keyed by ChunkMetadata reference hash
+    // (matching how the assembler and OpenStorage look them up).
+    let (_, chunk_md_refh) = cm.reference();
+    let result = ChunkProvider::get(mem.as_ref(), &chunk_md_refh, None)
         .await
         .expect("plaintext must be in MemoryStorage");
     assert_eq!(result.chunk, plaintext_bytes, "stored plaintext must match original");

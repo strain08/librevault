@@ -131,6 +131,7 @@ async fn uploader_serves_block_to_authenticated_peer() {
     let node_a = spawn_p2p(
         Keypair::generate_ed25519(),
         vec![FolderConfig {
+            root_path: Default::default(),
             secret: secret.clone(),
             meta_store: None,
             dss: Some(dss_a),
@@ -142,6 +143,7 @@ async fn uploader_serves_block_to_authenticated_peer() {
     let node_b = spawn_p2p(
         Keypair::generate_ed25519(),
         vec![FolderConfig {
+            root_path: Default::default(),
             secret: secret.clone(),
             meta_store: None,
             dss: None,
@@ -239,6 +241,7 @@ async fn uploader_rejects_unauthenticated_peer() {
     let node_a = spawn_p2p(
         Keypair::generate_ed25519(),
         vec![FolderConfig {
+            root_path: Default::default(),
             secret: secret_a.clone(),
             meta_store: None,
             dss: Some(dss_a),
@@ -250,6 +253,7 @@ async fn uploader_rejects_unauthenticated_peer() {
     let node_b = spawn_p2p(
         Keypair::generate_ed25519(),
         vec![FolderConfig {
+            root_path: Default::default(),
             secret: secret_b.clone(),
             meta_store: None,
             dss: None,

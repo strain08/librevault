@@ -36,6 +36,7 @@ use crate::sqlentity::materialized;
 /// Reads chunks from synced files and tracks their locations in SQLite.
 pub struct MaterializedFolder {
     root: PathBuf,
+    #[allow(dead_code)]
     db: Arc<DB>,
     rdb: Arc<DatabaseConnection>,
     dss: Arc<DataStreamStorage>,

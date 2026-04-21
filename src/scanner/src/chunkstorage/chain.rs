@@ -55,7 +55,6 @@ mod tests {
     use librevault_core::proto::ReferenceHash;
 
     use crate::chunkstorage::memory::MemoryStorage;
-    use crate::chunkstorage::open::OpenStorage;
     use crate::chunkstorage::{ChunkProvider, ChunkSink, ChunkStorageError};
 
     use super::ChainStorage;

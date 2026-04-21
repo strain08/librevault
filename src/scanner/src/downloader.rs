@@ -140,6 +140,7 @@ pub fn spawn_downloader(
 // ── Internal types ────────────────────────────────────────────────────────────
 
 #[derive(Clone)]
+#[allow(dead_code)]
 enum DownloadState {
     Needed,
     InFlight { peer: PeerId, sent_at: Instant },

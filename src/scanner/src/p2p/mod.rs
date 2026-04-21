@@ -34,7 +34,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::net::{Ipv4Addr, Ipv6Addr};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -74,7 +74,7 @@ use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 
 pub mod handshake;
-use handshake::{HandshakeCodec, HANDSHAKE_PROTOCOL, capabilities_for, detect_mtime_precise};
+use handshake::{HandshakeCodec, HANDSHAKE_PROTOCOL, capabilities_for};
 pub mod sync_codec;
 use sync_codec::{SyncCodec, SYNC_PROTOCOL};
 
@@ -354,6 +354,7 @@ impl Default for PeerChokeState {
 }
 
 struct FolderState {
+    #[allow(dead_code)]
     root_path: PathBuf,
     secret: Secret,
     folder_id: Vec<u8>,
@@ -697,11 +698,13 @@ fn handle_swarm_event(
         SwarmEvent::ConnectionClosed { peer_id, cause, .. } => {
             info!("Disconnected from {peer_id}: {cause:?}");
             for folder in state.folders.values_mut() {
-                folder.authenticated_peers.remove(&peer_id);
+                let was_authenticated = folder.authenticated_peers.remove(&peer_id);
                 folder.peer_caps.remove(&peer_id);
                 folder.peer_choke.remove(&peer_id);
-                if let Some(tx) = &folder.downloader_tx {
-                    let _ = tx.try_send(DownloaderCmd::PeerGone { peer_id });
+                if was_authenticated {
+                    if let Some(tx) = &folder.downloader_tx {
+                        let _ = tx.try_send(DownloaderCmd::PeerGone { peer_id });
+                    }
                 }
             }
         }
