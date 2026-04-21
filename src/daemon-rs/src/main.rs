@@ -23,8 +23,10 @@
 //! - `index.rdb/` — RocksDB (snapshots, objects, datastreams).
 //! - `state.db3` — SQLite (materialized chunk locations).
 
+use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
+use std::sync::Mutex;
 use std::time::Duration;
 
 use clap::{Parser, Subcommand};
@@ -56,6 +58,11 @@ struct Cli {
     /// Useful for running multiple independent peers on the same machine.
     #[arg(long, global = true)]
     config: Option<PathBuf>,
+
+    /// Write structured log output to this file instead of stderr.
+    /// The file is written without ANSI colour codes.
+    #[arg(long, global = true)]
+    log_file: Option<PathBuf>,
 
     #[command(subcommand)]
     command: Commands,
@@ -109,13 +116,26 @@ enum AddCmd {
 
 #[tokio::main]
 async fn main() {
+    let args = Cli::parse();
+
+    let filter = EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| EnvFilter::new("info"));
+
+    if let Some(ref log_path) = args.log_file {
+        let file = File::create(log_path)
+            .unwrap_or_else(|e| panic!("Cannot open log file {log_path:?}: {e}"));
+        tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .with_ansi(false)
+            .with_writer(Mutex::new(file))
+            .init();
+    } else {
+        tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .init();
+    }
+
     print!("{BANNER}");
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| EnvFilter::new("info")),
-        )
-        .init();
 
     let project_dirs = ProjectDirs::from("com", "Librevault", "Librevault Client").unwrap();
     let default_config_file = project_dirs.config_dir().join("config.toml");
@@ -123,7 +143,6 @@ async fn main() {
 
     info!("Librevault v{}", env!("CARGO_PKG_VERSION"));
 
-    let args = Cli::parse();
     let config_file = args.config.unwrap_or(default_config_file);
 
     // Identity lives alongside the config file so each --config path gets its own peer ID.
