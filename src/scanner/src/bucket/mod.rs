@@ -460,7 +460,7 @@ async fn run_bucket(
                                         let pid = path_id_of(object);
                                         let rev = revision_of(object);
                                         ms.put(&pid, rev, &signed_meta);
-                                        tracing::warn!(
+                                        tracing::debug!(
                                             "[meta_store] stored: path_id={} revision={}",
                                             hex::encode(&pid),
                                             rev,

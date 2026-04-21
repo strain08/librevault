@@ -290,6 +290,12 @@ impl NodeBehaviour {
             let config = gossipsub::ConfigBuilder::default()
                 .heartbeat_interval(Duration::from_secs(1))
                 .validation_mode(gossipsub::ValidationMode::Strict)
+                // Small-network settings: work correctly with as few as 2 peers.
+                .mesh_n(2)
+                .mesh_n_low(1)
+                .mesh_n_high(4)
+                .mesh_outbound_min(0)   // allow inbound-only connections in the mesh
+                .flood_publish(true)    // always deliver to all subscribed peers, not just mesh
                 .build()
                 .expect("invalid gossipsub config");
             gossipsub::Behaviour::new(gossipsub::MessageAuthenticity::Signed(key.clone()), config)
@@ -1350,6 +1356,8 @@ fn handle_sync_event(
 /// Respond to a `BlockRequest` with a `BlockReply` containing the encrypted chunk (§2.8).
 ///
 /// This is a background task because chunk retrieval from disk is async.
+/// The channel is **always** consumed — a `None` response signals "not available"
+/// and prevents the requester from treating a dropped channel as a retryable EOF.
 async fn on_block_request(
     state: Arc<tokio::sync::Mutex<SwarmState>>,
     peer: PeerId,
@@ -1358,61 +1366,60 @@ async fn on_block_request(
     channel: request_response::ResponseChannel<SyncResponse>,
     cmd_tx: mpsc::Sender<P2PCmd>,
 ) {
+    let reply = build_block_reply(&state, &peer, &folder_id, &block_req).await;
+    let response = SyncResponse {
+        folder_id,
+        response: reply.map(|r| sync_response::Response::BlockReply(r)),
+    };
+    let _ = cmd_tx.send(P2PCmd::SendSyncResponse { channel, response }).await;
+}
+
+/// Inner fallible logic for `on_block_request`. Returns `Some(BlockReply)` on success,
+/// `None` when the chunk is unavailable or the request should be denied.
+async fn build_block_reply(
+    state: &Arc<tokio::sync::Mutex<SwarmState>>,
+    peer: &PeerId,
+    folder_id: &[u8],
+    block_req: &BlockRequest,
+) -> Option<BlockReply> {
     let ct_hash = ReferenceHash { multihash: block_req.ct_hash.clone() };
 
     // 1. Resolve ct_hash → ChunkMetadata and clone everything needed for async work.
     //    The lock is released before any I/O so the swarm event loop is not stalled.
     let (chunk_md_refh, chunk_md, chunk_store, enc_key) = {
         let state_guard = state.lock().await;
-        let folder = match state_guard.folders.get(&folder_id) {
-            Some(f) => f,
-            None => return,
-        };
+        let folder = state_guard.folders.get(folder_id)?;
 
-        if !folder.authenticated_peers.contains(&peer) {
+        if !folder.authenticated_peers.contains(peer) {
             warn!(
-                "BlockRequest from unauthenticated peer {} for folder {} — dropping",
+                "BlockRequest from unauthenticated peer {} for folder {} — denying",
                 peer,
-                hex::encode(&folder_id),
+                hex::encode(folder_id),
             );
-            return;
+            return None;
         }
 
         // §2.9: do not serve a peer we are choking.
-        if folder.peer_choke.get(&peer).map(|s| s.am_choking).unwrap_or(false) {
+        if folder.peer_choke.get(peer).map(|s| s.am_choking).unwrap_or(false) {
             debug!(
-                "on_block_request: we are choking peer {} for folder {} — dropping BlockRequest",
+                "on_block_request: we are choking peer {} for folder {} — denying",
                 peer,
-                hex::encode(&folder_id),
+                hex::encode(folder_id),
             );
-            return;
+            return None;
         }
 
-        let dss = match &folder.dss {
-            Some(d) => d,
-            None => return,
-        };
+        let dss = folder.dss.as_ref()?;
+        let chunk_store = folder.chunk_store.as_ref()?.clone();
 
-        let chunk_store = match &folder.chunk_store {
-            Some(c) => c.clone(),
-            None => return,
-        };
-
-        let chunk_md_refh = match dss.resolve_chunk_md_by_ct_hash(&ct_hash) {
-            Some(r) => r,
-            None => return,
-        };
-
-        let chunk_md = match dss.get_chunk_md(&chunk_md_refh) {
-            Some(m) => m,
-            None => return,
-        };
+        let chunk_md_refh = dss.resolve_chunk_md_by_ct_hash(&ct_hash)?;
+        let chunk_md = dss.get_chunk_md(&chunk_md_refh)?;
 
         let enc_key = match folder.secret.get_symmetric_key() {
             Ok(k) => k.to_vec(),
             Err(e) => {
                 warn!("on_block_request: cannot derive symmetric key: {e:?}");
-                return;
+                return None;
             }
         };
 
@@ -1420,18 +1427,24 @@ async fn on_block_request(
         // state_guard dropped here — lock released before any async I/O
     };
 
-    let enc_meta = match chunk_md.encryption_metadata {
-        Some(m) => m,
-        None => {
-            warn!("on_block_request: ChunkMetadata missing encryption_metadata for ct_hash {}", hex::encode(&block_req.ct_hash));
-            return;
-        }
-    };
+    let enc_meta = chunk_md.encryption_metadata.or_else(|| {
+        warn!(
+            "on_block_request: ChunkMetadata missing encryption_metadata for ct_hash {}",
+            hex::encode(&block_req.ct_hash)
+        );
+        None
+    })?;
 
     // 2. Retrieve plaintext from storage (async disk I/O, no lock held).
     let result = match chunk_store.get(&chunk_md_refh, None).await {
         Ok(r) => r,
-        Err(_) => return,
+        Err(e) => {
+            debug!(
+                "on_block_request: chunk {} not available in storage: {e:?}",
+                hex::encode(&block_req.ct_hash)
+            );
+            return None;
+        }
     };
 
     // 3. Re-encrypt to reproduce the ciphertext matching ct_hash.
@@ -1439,21 +1452,18 @@ async fn on_block_request(
 
     let actual_ct_hash = ReferenceHash::from_serialized(&enc_data.ciphertext);
     if actual_ct_hash != ct_hash {
-        warn!("on_block_request: ct_hash mismatch on re-encrypt for folder {}", hex::encode(&folder_id));
-        return;
+        warn!(
+            "on_block_request: ct_hash mismatch on re-encrypt for folder {}",
+            hex::encode(folder_id)
+        );
+        return None;
     }
 
-    // 4. Send the reply back through the swarm.
-    let response = SyncResponse {
-        folder_id,
-        response: Some(sync_response::Response::BlockReply(BlockReply {
-            ct_hash: block_req.ct_hash,
-            offset: block_req.offset,
-            data: enc_data.ciphertext,
-        })),
-    };
-
-    let _ = cmd_tx.send(P2PCmd::SendSyncResponse { channel, response }).await;
+    Some(BlockReply {
+        ct_hash: block_req.ct_hash.clone(),
+        offset: block_req.offset,
+        data: enc_data.ciphertext,
+    })
 }
 
 /// Respond to a `MetaRequest` with a `MetaReply` containing the stored `SignedMeta` (§2.5).
@@ -1489,7 +1499,7 @@ fn on_meta_request(
         }
     };
 
-    warn!(
+    debug!(
         "on_meta_request: peer={peer} folder={} path_id={} revision={}",
         hex::encode(folder_id),
         hex::encode(&rev.path_id),

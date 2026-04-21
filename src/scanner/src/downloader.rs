@@ -412,10 +412,20 @@ impl DownloaderState {
 
     fn on_block_failed(&mut self, peer_id: PeerId, ct_hash: Vec<u8>) {
         debug!(
-            "BlockFailed from peer {} for chunk {} — re-queuing",
+            "BlockFailed from peer {} for chunk {} — evicting peer from availability and re-queuing",
             peer_id,
             hex::encode(&ct_hash),
         );
+        // Remove this chunk from the peer's announced set so schedule_next does not
+        // immediately re-dispatch to a peer that just signalled it cannot serve the chunk.
+        // If the peer later acquires the chunk it will re-announce via HaveChunk.
+        if let Some(peer_chunks) = self.peer_availability.get_mut(&peer_id) {
+            if peer_chunks.remove(&ct_hash) {
+                if let Some(count) = self.chunk_peer_count.get_mut(&ct_hash) {
+                    *count = count.saturating_sub(1);
+                }
+            }
+        }
         self.requeue(&peer_id, &ct_hash);
     }
 
