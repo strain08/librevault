@@ -4,8 +4,8 @@
 //! directly without spinning up a swarm.
 
 use librevault_core::proto::{
-    BlockReply, BlockRequest, MetaReply, MetaRequest, PathRevision, SignedMeta, SyncRequest,
-    SyncResponse, sync_request, sync_response,
+    BlockReply, BlockReplyItem, BlockRequest, MetaReply, MetaRequest, PathRevision, SignedMeta,
+    SyncRequest, SyncResponse, sync_request, sync_response,
 };
 use prost::Message;
 
@@ -115,9 +115,7 @@ fn block_reply_push_roundtrip() {
     let req = SyncRequest {
         folder_id: folder_id.clone(),
         request: Some(sync_request::Request::BlockReply(BlockReply {
-            ct_hash: ct_hash.clone(),
-            offset: 0,
-            data: data.clone(),
+            chunks: vec![BlockReplyItem { ct_hash: ct_hash.clone(), offset: 0, data: data.clone() }],
         })),
     };
 
@@ -126,9 +124,11 @@ fn block_reply_push_roundtrip() {
     assert_eq!(decoded.folder_id, folder_id);
     match decoded.request.expect("request oneof") {
         sync_request::Request::BlockReply(br) => {
-            assert_eq!(br.ct_hash, ct_hash);
-            assert_eq!(br.offset, 0);
-            assert_eq!(br.data, data);
+            assert_eq!(br.chunks.len(), 1);
+            let item = &br.chunks[0];
+            assert_eq!(item.ct_hash, ct_hash);
+            assert_eq!(item.offset, 0);
+            assert_eq!(item.data, data);
         }
         other => panic!("unexpected variant: {other:?}"),
     }

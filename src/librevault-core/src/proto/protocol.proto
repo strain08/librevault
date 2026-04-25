@@ -61,10 +61,14 @@ message BlockRequest {
   repeated BlockRequestItem chunks = 1;
 }
 
-message BlockReply {
+message BlockReplyItem {
   bytes  ct_hash = 1;
   uint32 offset  = 2;
   bytes  data    = 3;
+}
+
+message BlockReply {
+  repeated BlockReplyItem chunks = 1;
 }
 
 // Choke/unchoke/interest signals (§2.9).

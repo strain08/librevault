@@ -55,10 +55,10 @@ use libp2p::{
 use prost::Message as ProstMessage;
 use librevault_core::indexer::reference::ReferenceExt;
 use librevault_core::proto::{
-    BlockReply, BlockRequest, ChokeSignal, EncryptedData, FolderHandshake, HaveChunk,
-    HaveMeta, InterestedSignal, MetaReply, MetaRequest, NotInterestedSignal, ObjectMetadata,
-    PathRevision, PubSubMessage, ReferenceHash, SyncRequest, SyncResponse, UnchokeSignal,
-    pub_sub_message, sync_request, sync_response,
+    BlockReply, BlockReplyItem, BlockRequest, ChokeSignal, EncryptedData, FolderHandshake,
+    HaveChunk, HaveMeta, InterestedSignal, MetaReply, MetaRequest, NotInterestedSignal,
+    ObjectMetadata, PathRevision, PubSubMessage, ReferenceHash, SyncRequest, SyncResponse,
+    UnchokeSignal, pub_sub_message, sync_request, sync_response,
 };
 
 use crate::bucket::BucketCmd;
@@ -1300,18 +1300,20 @@ fn handle_sync_event(
                     let _ = swarm.behaviour_mut().sync.send_response(channel, ack);
 
                     debug!(
-                        "BlockReply (push) from {peer} for folder {} ct_hash={}",
+                        "BlockReply (push) from {peer} for folder {} chunks={}",
                         hex::encode(&folder_id),
-                        hex::encode(&block_reply.ct_hash),
+                        block_reply.chunks.len(),
                     );
                     if let Some(fs) = state.folders.get(&folder_id) {
                         if let Some(tx) = &fs.downloader_tx {
-                            let _ = tx.try_send(DownloaderCmd::BlockReceived {
-                                folder_id,
-                                peer_id: peer,
-                                ct_hash: block_reply.ct_hash,
-                                data: block_reply.data,
-                            });
+                            for chunk in block_reply.chunks {
+                                let _ = tx.try_send(DownloaderCmd::BlockReceived {
+                                    folder_id: folder_id.clone(),
+                                    peer_id: peer,
+                                    ct_hash: chunk.ct_hash,
+                                    data: chunk.data,
+                                });
+                            }
                         }
                     }
                 }
@@ -1422,19 +1424,34 @@ async fn on_block_request(
         hex::encode(&folder_id),
     );
 
-    // Process each chunk in the batch and send as push BlockReply.
+    // Build replies in sub-batches and flush after each one.
+    // Flushing every SUB_BATCH chunks bounds the time between the requester
+    // receiving the first data and the last, preventing the downloader's
+    // REQUEST_TIMEOUT from firing on a slow (e.g. debug-mode) uploader.
+    const SUB_BATCH: usize = 16;
+    let mut reply_chunks: Vec<BlockReplyItem> = Vec::with_capacity(SUB_BATCH);
     for item in block_req.chunks {
-        if let Some(reply) = build_block_reply(&state, &peer, &folder_id, &item.ct_hash, item.offset, item.size).await {
-            let _ = cmd_tx.send(P2PCmd::SendPushBlockReply {
-                peer_id: peer,
-                folder_id: folder_id.clone(),
-                reply,
-            }).await;
+        if let Some(chunk) = build_block_reply(&state, &peer, &folder_id, &item.ct_hash, item.offset, item.size).await {
+            reply_chunks.push(chunk);
+            if reply_chunks.len() >= SUB_BATCH {
+                let _ = cmd_tx.send(P2PCmd::SendPushBlockReply {
+                    peer_id: peer,
+                    folder_id: folder_id.clone(),
+                    reply: BlockReply { chunks: std::mem::take(&mut reply_chunks) },
+                }).await;
+            }
         }
+    }
+    if !reply_chunks.is_empty() {
+        let _ = cmd_tx.send(P2PCmd::SendPushBlockReply {
+            peer_id: peer,
+            folder_id,
+            reply: BlockReply { chunks: reply_chunks },
+        }).await;
     }
 }
 
-/// Inner fallible logic for `on_block_request`. Returns `Some(BlockReply)` on success,
+/// Inner fallible logic for `on_block_request`. Returns `Some(BlockReplyItem)` on success,
 /// `None` when the chunk is unavailable or the request should be denied.
 async fn build_block_reply(
     state: &Arc<tokio::sync::Mutex<SwarmState>>,
@@ -1443,7 +1460,7 @@ async fn build_block_reply(
     ct_hash_bytes: &[u8],
     offset: u32,
     _size: u32, // size=0 means full chunk; currently only full chunks supported.
-) -> Option<BlockReply> {
+) -> Option<BlockReplyItem> {
     let ct_hash = ReferenceHash { multihash: ct_hash_bytes.to_vec() };
 
     // 1. Resolve ct_hash → ChunkMetadata and clone everything needed for async work.
@@ -1521,7 +1538,7 @@ async fn build_block_reply(
         return None;
     }
 
-    Some(BlockReply {
+    Some(BlockReplyItem {
         ct_hash: ct_hash_bytes.to_vec(),
         offset,
         data: enc_data.ciphertext,
