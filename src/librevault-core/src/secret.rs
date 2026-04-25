@@ -222,6 +222,21 @@ impl Secret {
         Ok(mac.finalize().into_bytes().to_vec())
     }
 
+    /// Derive a gossipsub topic ID: `hex(HMAC-SHA3-256(symmetric_key, topic_name))`.
+    ///
+    /// Topic IDs are opaque to unauthorized observers — a peer without the folder
+    /// secret cannot enumerate which topics correspond to which folder.  Returns
+    /// [`SecretError::DeriveError`] for [`Secret::Verifier`] (no symmetric key).
+    pub fn derive_gossip_topic(&self, topic_name: &str) -> Result<String, SecretError> {
+        use hmac::{Hmac, KeyInit, Mac};
+        type HmacSha3_256 = Hmac<sha3::Sha3_256>;
+
+        let key = self.get_symmetric_key()?;
+        let mut mac = HmacSha3_256::new_from_slice(key).map_err(|_| SecretError::CryptoError)?;
+        mac.update(topic_name.as_bytes());
+        Ok(hex::encode(mac.finalize().into_bytes()))
+    }
+
     /// Return the folder identifier: SHA3-256 of the Ed25519 public key (32 bytes).
     pub fn get_id(&self) -> Vec<u8> {
         Sha3_256::digest(self.get_public_key().unwrap().as_bytes()).to_vec()

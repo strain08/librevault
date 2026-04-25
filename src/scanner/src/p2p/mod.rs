@@ -87,13 +87,20 @@ use crate::signed_meta_storage::{SignedMetaStorage, path_id_of, revision_of};
 const PROTOCOL_FAMILY: &str = "librevault/1.0.0";
 
 // ── Gossipsub topic helpers ───────────────────────────────────────────────────
+//
+// Topic IDs are HMAC-SHA3-256(symmetric_key, topic_name) so they reveal nothing
+// to unauthorized observers (§3.8b / daemon-simplify.md §3).
 
-fn have_meta_topic(folder_id: &[u8]) -> gossipsub::IdentTopic {
-    gossipsub::IdentTopic::new(format!("have_meta/{}", hex::encode(folder_id)))
+fn have_meta_topic(secret: &Secret) -> gossipsub::IdentTopic {
+    gossipsub::IdentTopic::new(
+        secret.derive_gossip_topic("have_meta").expect("have_meta topic derivation"),
+    )
 }
 
-fn have_chunk_topic(folder_id: &[u8]) -> gossipsub::IdentTopic {
-    gossipsub::IdentTopic::new(format!("have_chunk/{}", hex::encode(folder_id)))
+fn have_chunk_topic(secret: &Secret) -> gossipsub::IdentTopic {
+    gossipsub::IdentTopic::new(
+        secret.derive_gossip_topic("have_chunk").expect("have_chunk topic derivation"),
+    )
 }
 
 // ── Public config types ───────────────────────────────────────────────────────
@@ -456,8 +463,8 @@ pub fn spawn_p2p(id_keys: Keypair, folders: Vec<FolderConfig>) -> P2PHandle {
         .into_iter()
         .map(|fc| {
             let folder_id = fc.secret.get_id();
-            let hmt = have_meta_topic(&folder_id);
-            let hct = have_chunk_topic(&folder_id);
+            let hmt = have_meta_topic(&fc.secret);
+            let hct = have_chunk_topic(&fc.secret);
             let state = FolderState {
                 root_path: fc.root_path.clone(),
                 folder_id: folder_id.clone(),
@@ -480,8 +487,8 @@ pub fn spawn_p2p(id_keys: Keypair, folders: Vec<FolderConfig>) -> P2PHandle {
 
     // Subscribe to gossipsub topics for each folder.
     for fs in folder_map.values() {
-        let hmt = have_meta_topic(&fs.folder_id);
-        let hct = have_chunk_topic(&fs.folder_id);
+        let hmt = have_meta_topic(&fs.secret);
+        let hct = have_chunk_topic(&fs.secret);
         swarm.behaviour_mut().gossipsub.subscribe(&hmt).expect("gossipsub subscribe");
         swarm.behaviour_mut().gossipsub.subscribe(&hct).expect("gossipsub subscribe");
         info!(
