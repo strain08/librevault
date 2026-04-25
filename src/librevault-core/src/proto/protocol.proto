@@ -100,8 +100,7 @@ message SyncRequest {
 message SyncResponse {
   bytes folder_id = 1;
   oneof response {
-    MetaReply  meta_reply  = 2;
-    BlockReply block_reply = 3;
+    MetaReply meta_reply = 2;
   }
 }
 

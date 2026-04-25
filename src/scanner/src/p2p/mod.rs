@@ -1365,7 +1365,7 @@ fn handle_sync_event(
                 Some(sync_response::Response::MetaReply(meta_reply)) => {
                     on_meta_reply(state, peer, &folder_id, meta_reply);
                 }
-                None => {
+None => {
                     debug!("Empty SyncResponse (ack) from {peer} for folder {}", hex::encode(&folder_id));
                 }
             }

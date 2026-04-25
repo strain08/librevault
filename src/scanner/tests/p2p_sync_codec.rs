@@ -102,30 +102,30 @@ fn meta_reply_roundtrip() {
             assert_eq!(smeta.signature, sig_bytes);
             assert_eq!(mr.bitfield, bitfield);
         }
-        other => panic!("unexpected variant: {other:?}"),
     }
 }
 
 #[test]
-fn block_reply_roundtrip() {
+fn block_reply_push_roundtrip() {
+    // §3.8c: BlockReply travels as a SyncRequest push, not a SyncResponse.
     let folder_id = vec![0x22u8; 32];
     let ct_hash = vec![0xDEu8; 32];
     let data = vec![0x55u8; 4096];
 
-    let resp = SyncResponse {
+    let req = SyncRequest {
         folder_id: folder_id.clone(),
-        response: Some(sync_response::Response::BlockReply(BlockReply {
+        request: Some(sync_request::Request::BlockReply(BlockReply {
             ct_hash: ct_hash.clone(),
             offset: 0,
             data: data.clone(),
         })),
     };
 
-    let decoded = roundtrip_response(resp);
+    let decoded = roundtrip_request(req);
 
     assert_eq!(decoded.folder_id, folder_id);
-    match decoded.response.expect("response oneof") {
-        sync_response::Response::BlockReply(br) => {
+    match decoded.request.expect("request oneof") {
+        sync_request::Request::BlockReply(br) => {
             assert_eq!(br.ct_hash, ct_hash);
             assert_eq!(br.offset, 0);
             assert_eq!(br.data, data);
