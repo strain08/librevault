@@ -16,9 +16,8 @@
 //! # Persisted bitfield (P10 stub)
 //!
 //! Each received ciphertext chunk is marked in RocksDB (`"downloader.recv:"` prefix)
-//! so that a restart can skip already-downloaded chunks — provided they are still
-//! in [`MemoryStorage`].  Until `EncStorage` is added (§2.8), the bitfield is written
-//! on receive but ignored on startup because MemoryStorage is empty after a restart.
+//! so that a restart can skip already-downloaded chunks.  Chunks are persisted to
+//! [`EncStorage`] immediately after receipt, so the bitfield survives restarts.
 //!
 //! # Data-safety (Rule 3)
 //!
@@ -45,6 +44,7 @@ use tokio::task::JoinHandle;
 use tracing::{debug, warn};
 
 use crate::bucket::BucketCmd;
+use crate::chunkstorage::enc::EncStorage;
 use crate::chunkstorage::memory::MemoryStorage;
 use crate::chunkstorage::ChunkSink;
 use crate::p2p::P2PCmd;
@@ -104,12 +104,16 @@ pub struct DownloaderHandle {
 ///
 /// - `db` — the bucket's RocksDB instance (shared); used for the persisted bitfield.
 /// - `memory_storage` — in-flight plaintext chunk cache.
+/// - `enc_storage` — persistent encrypted chunk store; chunks are written here after
+///   receipt and then evicted from `memory_storage` to free the in-flight budget.
+///   `None` when no symmetric key is available (Verifier-only secret).
 /// - `bucket_cmd_tx` — used to send `BucketCmd::AssembleNow` when a file completes.
 /// - `p2p_cmd_tx` — used to send `P2PCmd::SendBlockRequest` to the P2P swarm.
 /// - `secrets` — map of `folder_id → Secret` for decryption.
 pub fn spawn_downloader(
     db: Arc<DB>,
     memory_storage: Arc<MemoryStorage>,
+    enc_storage: Option<Arc<EncStorage>>,
     bucket_cmd_tx: mpsc::Sender<BucketCmd>,
     p2p_cmd_tx: mpsc::Sender<P2PCmd>,
     secrets: HashMap<Vec<u8>, Secret>,
@@ -127,6 +131,7 @@ pub fn spawn_downloader(
         ct_to_folder_id: HashMap::new(),
         db,
         memory_storage,
+        enc_storage,
         bucket_cmd_tx,
         p2p_cmd_tx,
         secrets,
@@ -169,6 +174,7 @@ struct DownloaderState {
     ct_to_folder_id: HashMap<Vec<u8>, Vec<u8>>,           // ct_hash → folder_id
     db: Arc<DB>,
     memory_storage: Arc<MemoryStorage>,
+    enc_storage: Option<Arc<EncStorage>>,
     bucket_cmd_tx: mpsc::Sender<BucketCmd>,
     p2p_cmd_tx: mpsc::Sender<P2PCmd>,
     secrets: HashMap<Vec<u8>, Secret>,
@@ -368,10 +374,23 @@ impl DownloaderState {
         // The assembler (and OpenStorage) look up chunks by ChunkMetadata reference
         // hash, so we must use that as the key rather than expected_pt (chunk_pt).
         let (_, chunk_md_refh) = cm.reference();
-        if let Err(e) = self.memory_storage.put(&chunk_md_refh, plaintext).await {
+        if let Err(e) = self.memory_storage.put(&chunk_md_refh, plaintext.clone()).await {
             warn!("BlockReceived: MemoryStorage put failed for {}: {e}", hex::encode(&ct_hash));
             self.requeue(&peer_id, &ct_hash);
             return;
+        }
+
+        // — Persist to EncStorage; evict from in-flight RAM budget on success ——
+        if let Some(enc) = &self.enc_storage {
+            match enc.put(&chunk_md_refh, plaintext).await {
+                Ok(()) => { self.memory_storage.evict(&chunk_md_refh); }
+                Err(e) => {
+                    warn!(
+                        "BlockReceived: EncStorage put failed for {} — chunk remains in MemoryStorage only: {e}",
+                        hex::encode(&ct_hash),
+                    );
+                }
+            }
         }
 
         // — Persist to RocksDB bitfield (P10 stub) —————————————————————————

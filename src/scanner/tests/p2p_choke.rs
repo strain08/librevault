@@ -107,7 +107,7 @@ async fn downloader_choke_requeues_inflight() {
 
     let mut secrets = HashMap::new();
     secrets.insert(folder_id.clone(), secret);
-    let dl = spawn_downloader(open_tmp_db(&dir), mem, bucket_tx, p2p_tx, secrets);
+    let dl = spawn_downloader(open_tmp_db(&dir), mem, None, bucket_tx, p2p_tx, secrets);
 
     let peer_a = PeerId::random();
     let peer_b = PeerId::random();
@@ -188,7 +188,7 @@ async fn downloader_unchoke_resumes_blocked_chunk() {
 
     let mut secrets = HashMap::new();
     secrets.insert(folder_id.clone(), secret);
-    let dl = spawn_downloader(open_tmp_db(&dir), mem, bucket_tx, p2p_tx, secrets);
+    let dl = spawn_downloader(open_tmp_db(&dir), mem, None, bucket_tx, p2p_tx, secrets);
 
     let peer_a = PeerId::random();
 

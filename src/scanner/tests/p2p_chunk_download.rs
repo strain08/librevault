@@ -92,7 +92,7 @@ async fn downloader_decrypt_and_store_chunk() {
     let mut secrets = HashMap::new();
     secrets.insert(folder_id.clone(), secret.clone());
 
-    let dl = spawn_downloader(db, Arc::clone(&mem), bucket_tx, p2p_tx, secrets);
+    let dl = spawn_downloader(db, Arc::clone(&mem), None, bucket_tx, p2p_tx, secrets);
 
     // Tell the downloader we need this chunk.
     let meta = ObjectMetadata {
@@ -185,7 +185,7 @@ async fn downloader_rejects_corrupt_ciphertext() {
     let mut secrets = HashMap::new();
     secrets.insert(folder_id.clone(), secret.clone());
 
-    let dl = spawn_downloader(db, Arc::clone(&mem), bucket_tx, p2p_tx, secrets);
+    let dl = spawn_downloader(db, Arc::clone(&mem), None, bucket_tx, p2p_tx, secrets);
 
     let meta = ObjectMetadata {
         r#type: ObjectType::File as i32,
@@ -266,7 +266,7 @@ async fn downloader_schedules_rarer_chunk_first() {
     let mut secrets = HashMap::new();
     secrets.insert(folder_id.clone(), secret.clone());
 
-    let dl = spawn_downloader(db, Arc::clone(&mem), bucket_tx, p2p_tx, secrets);
+    let dl = spawn_downloader(db, Arc::clone(&mem), None, bucket_tx, p2p_tx, secrets);
 
     // Register two needed chunks.
     let meta = ObjectMetadata {

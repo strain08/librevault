@@ -34,6 +34,7 @@ use hex;
 use crate::archive::{ArchivePolicy, Archiver};
 use crate::assembler::Assembler;
 use crate::chunkstorage::chain::ChainStorage;
+use crate::chunkstorage::enc::EncStorage;
 use crate::chunkstorage::materialized::MaterializedFolder;
 use crate::chunkstorage::memory::{DEFAULT_MAX_BYTES, MemoryStorage};
 use crate::chunkstorage::open::OpenStorage;
@@ -224,10 +225,21 @@ pub async fn spawn_bucket(
 
     let open_storage = Arc::new(OpenStorage::new(ms.clone(), dss.clone()));
     let memory_storage = Arc::new(MemoryStorage::new(DEFAULT_MAX_BYTES));
-    let chain_storage = Arc::new(ChainStorage::new(vec![
+
+    // EncStorage requires a symmetric key — available for Signer/Decrypter but not Verifier.
+    let enc_storage: Option<Arc<EncStorage>> = secret
+        .as_ref()
+        .filter(|s| s.get_symmetric_key().is_ok())
+        .map(|s| Arc::new(EncStorage::new(db.clone(), s.clone())));
+
+    let mut chain_providers: Vec<Arc<dyn ChunkProvider>> = vec![
         Arc::clone(&memory_storage) as Arc<dyn ChunkProvider>,
-        Arc::clone(&open_storage) as Arc<dyn ChunkProvider>,
-    ]));
+    ];
+    if let Some(enc) = &enc_storage {
+        chain_providers.push(Arc::clone(enc) as Arc<dyn ChunkProvider>);
+    }
+    chain_providers.push(Arc::clone(&open_storage) as Arc<dyn ChunkProvider>);
+    let chain_storage = Arc::new(ChainStorage::new(chain_providers));
     let assembler = Arc::new(Assembler::new(
         root.clone(),
         archiver.clone(),
@@ -261,6 +273,7 @@ pub async fn spawn_bucket(
             let dl = spawn_downloader(
                 db.clone(),
                 memory_storage.clone(),
+                enc_storage.clone(),
                 cmd_tx.clone(),
                 p2p_tx.clone(),
                 secrets,
