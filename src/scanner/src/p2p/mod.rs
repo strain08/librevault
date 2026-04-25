@@ -8,7 +8,7 @@
 //! | mDNS | LAN peer discovery |
 //! | Gossipsub | Pub/sub metadata broadcast |
 //! | Identify | Exchange protocol versions and addresses |
-//! | Kademlia | WAN DHT peer routing |
+//! | Peer Exchange (PEX) | WAN gossip-style peer list exchange |
 //! | request_response (handshake) | Folder auth handshake (§2.2) |
 //! | request_response (sync) | Meta and block transfer (§2.3+) |
 //!
@@ -39,12 +39,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures::StreamExt;
+pub use libp2p::{Multiaddr, PeerId};
 use libp2p::{
-    Multiaddr, PeerId, SwarmBuilder,
+    SwarmBuilder,
     gossipsub,
     identify,
     identity::Keypair,
-    kad::{self, store::MemoryStore},
     mdns,
     multiaddr::multiaddr,
     noise,
@@ -77,6 +77,10 @@ pub mod handshake;
 use handshake::{HandshakeCodec, HANDSHAKE_PROTOCOL, capabilities_for};
 pub mod sync_codec;
 use sync_codec::{SyncCodec, SYNC_PROTOCOL};
+pub mod peer_book;
+use peer_book::{PeerBook, lan_first};
+pub mod pex_codec;
+use pex_codec::{PexCodec, PEX_PROTOCOL, PexRequest, PexReply};
 
 use crate::signed_meta_storage::{SignedMetaStorage, path_id_of, revision_of};
 
@@ -276,9 +280,9 @@ struct NodeBehaviour {
     mdns: mdns::tokio::Behaviour,
     gossipsub: gossipsub::Behaviour,
     identify: identify::Behaviour,
-    kad: kad::Behaviour<MemoryStore>,
     handshake: request_response::Behaviour<HandshakeCodec>,
     sync: request_response::Behaviour<SyncCodec>,
+    pex: request_response::Behaviour<PexCodec>,
 }
 
 impl NodeBehaviour {
@@ -309,12 +313,6 @@ impl NodeBehaviour {
             identify::Config::new(PROTOCOL_FAMILY.into(), public_key),
         );
 
-        let kad = {
-            let mut config = kad::Config::default();
-            config.set_provider_publication_interval(Some(Duration::from_secs(10)));
-            kad::Behaviour::with_config(peer_id, MemoryStore::new(peer_id), config)
-        };
-
         let handshake = request_response::Behaviour::<HandshakeCodec>::new(
             [(HANDSHAKE_PROTOCOL.to_string(), request_response::ProtocolSupport::Full)],
             request_response::Config::default(),
@@ -325,7 +323,12 @@ impl NodeBehaviour {
             request_response::Config::default(),
         );
 
-        Self { mdns, gossipsub, identify, kad, handshake, sync }
+        let pex = request_response::Behaviour::<PexCodec>::new(
+            [(PEX_PROTOCOL.to_string(), request_response::ProtocolSupport::Full)],
+            request_response::Config::default(),
+        );
+
+        Self { mdns, gossipsub, identify, handshake, sync, pex }
     }
 }
 
@@ -416,6 +419,7 @@ struct SwarmState {
     /// Maps outstanding `BlockRequest` OutboundRequestIds to `(peer_id, folder_id, ct_hash)`
     /// so that `OutboundFailure` can forward `BlockFailed` to the correct Downloader.
     pending_block_reqs: HashMap<request_response::OutboundRequestId, (PeerId, Vec<u8>, Vec<u8>)>,
+    peer_book: PeerBook,
 }
 
 // ── Entry point ───────────────────────────────────────────────────────────────
@@ -503,6 +507,7 @@ pub fn spawn_p2p(id_keys: Keypair, folders: Vec<FolderConfig>) -> P2PHandle {
         listen_addrs: Vec::new(),
         topic_index,
         pending_block_reqs: HashMap::new(),
+        peer_book: PeerBook::new(),
     };
 
     let (cmd_tx, mut cmd_rx) = mpsc::channel::<P2PCmd>(64);
@@ -699,6 +704,8 @@ fn handle_swarm_event(
         SwarmEvent::ConnectionEstablished { peer_id, .. } => {
             info!("Connected to {peer_id}");
             initiate_handshakes(swarm, state, peer_id);
+            // Trigger PEX: request peer list from the newly connected peer.
+            swarm.behaviour_mut().pex.send_request(&peer_id, PexRequest);
         }
 
         SwarmEvent::ConnectionClosed { peer_id, cause, .. } => {
@@ -731,8 +738,17 @@ fn handle_swarm_event(
             handle_sync_event(swarm, state, state_arc, ev, cmd_tx);
         }
 
+        SwarmEvent::Behaviour(NodeBehaviourEvent::Pex(ev)) => {
+            handle_pex_event(swarm, state, ev);
+        }
+
         SwarmEvent::Behaviour(NodeBehaviourEvent::Gossipsub(ev)) => {
             handle_gossipsub_event(swarm, state, ev);
+        }
+
+        SwarmEvent::Behaviour(NodeBehaviourEvent::Identify(identify::Event::Received { peer_id, info, .. })) => {
+            debug!("Identify: received info from {peer_id}");
+            state.peer_book.merge(peer_id, info.listen_addrs);
         }
 
         SwarmEvent::Behaviour(NodeBehaviourEvent::Mdns(mdns::Event::Discovered(peers))) => {
@@ -741,7 +757,6 @@ fn handle_swarm_event(
             // addresses from previous daemon runs.
             let mut peer_addrs: HashMap<PeerId, Vec<Multiaddr>> = HashMap::new();
             for (peer_id, addr) in peers {
-                swarm.behaviour_mut().kad.add_address(&peer_id, addr.clone());
                 peer_addrs.entry(peer_id).or_default().push(addr);
             }
             for (peer_id, addrs) in peer_addrs {
@@ -1811,5 +1826,78 @@ fn on_meta_reply(
             remote_device_name: peer.to_string(),
             remote_short_peer_id: hex::encode(&peer.to_bytes()[..4]),
         });
+    }
+}
+
+// ── PEX event handler (§3.8a) ────────────────────────────────────────────────
+
+fn handle_pex_event(
+    swarm: &mut libp2p::Swarm<NodeBehaviour>,
+    state: &mut SwarmState,
+    event: request_response::Event<PexRequest, PexReply>,
+) {
+    match event {
+        request_response::Event::Message {
+            peer,
+            message: request_response::Message::Request { channel, .. },
+            ..
+        } => {
+            on_pex_request(swarm, state, peer, channel);
+        }
+
+        request_response::Event::Message {
+            peer,
+            message: request_response::Message::Response { response, .. },
+            ..
+        } => {
+            on_pex_reply(swarm, state, peer, response);
+        }
+
+        request_response::Event::OutboundFailure { peer, error, .. } => {
+            warn!("PEX request failure to {peer}: {error}");
+        }
+
+        request_response::Event::InboundFailure { peer, error, .. } => {
+            warn!("PEX inbound failure from {peer}: {error}");
+        }
+
+        request_response::Event::ResponseSent { .. } => {}
+    }
+}
+
+fn on_pex_request(
+    swarm: &mut libp2p::Swarm<NodeBehaviour>,
+    state: &SwarmState,
+    peer: PeerId,
+    channel: request_response::ResponseChannel<PexReply>,
+) {
+    debug!("PEX: sending peer list to {peer}");
+    let reply = PexReply {
+        peers: state.peer_book.all_peers(),
+    };
+    let _ = swarm.behaviour_mut().pex.send_response(channel, reply);
+}
+
+fn on_pex_reply(
+    swarm: &mut libp2p::Swarm<NodeBehaviour>,
+    state: &mut SwarmState,
+    peer: PeerId,
+    response: PexReply,
+) {
+    info!("PEX: received {} peers from {peer}", response.peers.len());
+    for (peer_id, addrs) in response.peers {
+        if peer_id == state.local_peer_id {
+            continue;
+        }
+        state.peer_book.merge(peer_id, addrs.clone());
+        if !swarm.is_connected(&peer_id) {
+            let sorted_addrs = lan_first(&addrs);
+            info!("PEX: dialing discovered peer {peer_id} with {} addresses", sorted_addrs.len());
+            let opts = DialOpts::peer_id(peer_id)
+                .addresses(sorted_addrs)
+                .condition(PeerCondition::Disconnected)
+                .build();
+            let _ = swarm.dial(opts);
+        }
     }
 }

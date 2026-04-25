@@ -2,7 +2,7 @@
 //!
 //! These tests use real filesystems (TempDir), real RocksDB, and real SQLite —
 //! they do NOT mock any storage layer because data-safety properties require
-//! the real implementations.  mDNS, Kademlia, and NAT traversal are skipped;
+//! the real implementations.  mDNS, PEX, and NAT traversal are skipped;
 //! the tests exercise only the local indexing path.
 
 use std::sync::Arc;

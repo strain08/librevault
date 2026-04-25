@@ -186,6 +186,30 @@ async fn main() {
             let p2p = p2p::spawn_p2p(id_keys, folder_configs);
             let p2p_cmd_tx = p2p.cmd_tx();
 
+            // Dial bootstrap peers (§3.8a).
+            for addr_str in &cfg.p2p.bootstrap {
+                if let Ok(addr) = scanner::p2p::Multiaddr::from_str(addr_str) {
+                    info!("Dialing bootstrap peer: {addr}");
+                    p2p.dial(addr).await;
+                } else {
+                    // Try parsing as host:port -> /ip4/host/tcp/port or /dns/host/tcp/port
+                    let parts: Vec<&str> = addr_str.split(':').collect();
+                    if parts.len() == 2 {
+                        if let Ok(port) = parts[1].parse::<u16>() {
+                            let host = parts[0];
+                            let proto = if host.parse::<std::net::Ipv4Addr>().is_ok() { "ip4" } else { "dns" };
+                            let addr_str = format!("/{}/{}/tcp/{}", proto, host, port);
+                            if let Ok(addr) = scanner::p2p::Multiaddr::from_str(&addr_str) {
+                                info!("Dialing bootstrap peer (dns): {addr}");
+                                p2p.dial(addr).await;
+                                continue;
+                            }
+                        }
+                    }
+                    tracing::warn!("Invalid bootstrap address: {addr_str}");
+                }
+            }
+
             let mut buckets: Vec<BucketHandle> = Vec::new();
             for entry in &cfg.buckets {
                 info!("Spawning bucket: {:?}", entry.path);

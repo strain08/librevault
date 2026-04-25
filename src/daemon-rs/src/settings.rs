@@ -28,6 +28,8 @@ pub struct BucketEntry {
 pub struct P2PConfig {
     /// Socket addresses to listen on.  Defaults to `0.0.0.0:0` and `[::]:0`.
     pub bind: Vec<SocketAddr>,
+    /// Bootstrap peers list (Multiaddrs or host:port).
+    pub bootstrap: Vec<String>,
 }
 
 /// Root configuration for the daemon.
@@ -48,6 +50,7 @@ impl Default for RootConfig {
             buckets: vec![],
             p2p: P2PConfig {
                 bind: vec!["0.0.0.0:0".parse().unwrap(), "[::]:0".parse().unwrap()],
+                bootstrap: vec![],
             },
         }
     }
