@@ -50,6 +50,7 @@ use crate::chunkstorage::ChunkSink;
 use crate::p2p::P2PCmd;
 
 const WINDOW_SIZE: usize = 8;
+const BATCH_SIZE: usize = 500;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const TIMEOUT_TICK: Duration = Duration::from_secs(5);
 
@@ -563,37 +564,54 @@ impl DownloaderState {
         // Sort highest-score first.
         candidates.sort_unstable_by(|a, b| b.0.cmp(&a.0));
 
+        let mut peer_batches: HashMap<PeerId, Vec<Vec<u8>>> = HashMap::new();
+
         for (_, peer_id, ct_hash) in candidates {
-            // Re-check window (may have grown from earlier iterations in this pass).
-            let inflight = peer_inflight.get(&peer_id).copied().unwrap_or(0);
-            if inflight >= self.window_size {
-                continue;
-            }
             // Re-check state (might have been transitioned earlier in this pass).
             if !matches!(self.needed_chunks.get(&ct_hash), Some(DownloadState::Needed)) {
                 continue;
             }
 
+            // Re-check window (may have grown from earlier iterations in this pass).
+            let inflight = peer_inflight.get(&peer_id).copied().unwrap_or(0);
+            if inflight >= self.window_size {
+                continue;
+            }
+
+            let batch = peer_batches.entry(peer_id.clone()).or_default();
+            if batch.len() < BATCH_SIZE {
+                batch.push(ct_hash.clone());
+
+                self.needed_chunks.insert(
+                    ct_hash.clone(),
+                    DownloadState::InFlight { peer: peer_id.clone(), sent_at: Instant::now() },
+                );
+                self.in_flight.insert((peer_id.clone(), ct_hash), Instant::now());
+                // Note: we don't increment peer_inflight here; this allows one pass
+                // to fill a batch of 500. Subsequent passes will see inflight >= window_size
+                // and wait for completion.
+            }
+        }
+
+        for (peer_id, ct_hashes) in peer_batches {
             let folder_id = self
                 .ct_to_folder_id
-                .get(&ct_hash)
+                .get(&ct_hashes[0])
                 .cloned()
                 .unwrap_or_default();
 
-            let _ = self.p2p_cmd_tx.try_send(P2PCmd::SendBlockRequest {
-                peer_id: peer_id.clone(),
-                folder_id,
-                ct_hash: ct_hash.clone(),
-                offset: 0,
-                size: 0,
-            });
-
-            self.needed_chunks.insert(
-                ct_hash.clone(),
-                DownloadState::InFlight { peer: peer_id.clone(), sent_at: Instant::now() },
+            debug!(
+                "Downloader: sending batch of {} BlockRequests to {} for folder {}",
+                ct_hashes.len(),
+                peer_id,
+                hex::encode(&folder_id),
             );
-            self.in_flight.insert((peer_id.clone(), ct_hash), Instant::now());
-            *peer_inflight.entry(peer_id).or_insert(0) += 1;
+
+            let _ = self.p2p_cmd_tx.try_send(P2PCmd::SendBlockRequest {
+                peer_id,
+                folder_id,
+                ct_hashes,
+            });
         }
     }
 

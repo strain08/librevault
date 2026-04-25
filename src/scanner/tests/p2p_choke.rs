@@ -129,9 +129,9 @@ async fn downloader_choke_requeues_inflight() {
     let first_req = timeout(Duration::from_secs(3), p2p_rx.recv())
         .await.expect("first SendBlockRequest must arrive").unwrap();
     match &first_req {
-        P2PCmd::SendBlockRequest { peer_id, ct_hash: rct, .. } => {
+        P2PCmd::SendBlockRequest { peer_id, ct_hashes: rct, .. } => {
             assert_eq!(*peer_id, peer_a, "first request must go to peer A");
-            assert_eq!(*rct, ct_hash);
+            assert_eq!(rct[0], ct_hash);
         }
         _ => panic!("Expected SendBlockRequest, got something else"),
     }
@@ -163,9 +163,9 @@ async fn downloader_choke_requeues_inflight() {
     .expect("second SendBlockRequest (to peer B) must arrive within 3s");
 
     match second_req {
-        P2PCmd::SendBlockRequest { peer_id, ct_hash: rct, .. } => {
+        P2PCmd::SendBlockRequest { peer_id, ct_hashes: rct, .. } => {
             assert_eq!(peer_id, peer_b, "second request must go to peer B");
-            assert_eq!(rct, ct_hash);
+            assert_eq!(rct[0], ct_hash);
         }
         _ => unreachable!(),
     }
@@ -222,9 +222,9 @@ async fn downloader_unchoke_resumes_blocked_chunk() {
     let req = timeout(Duration::from_secs(3), p2p_rx.recv())
         .await.expect("SendBlockRequest must arrive after unchoke").unwrap();
     match req {
-        P2PCmd::SendBlockRequest { peer_id, ct_hash: rct, .. } => {
+        P2PCmd::SendBlockRequest { peer_id, ct_hashes: rct, .. } => {
             assert_eq!(peer_id, peer_a, "request must go to now-unchoked peer A");
-            assert_eq!(rct, ct_hash);
+            assert_eq!(rct[0], ct_hash);
         }
         _ => panic!("Expected SendBlockRequest"),
     }

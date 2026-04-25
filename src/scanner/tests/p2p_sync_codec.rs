@@ -53,9 +53,11 @@ fn block_request_roundtrip() {
     let req = SyncRequest {
         folder_id: folder_id.clone(),
         request: Some(sync_request::Request::BlockRequest(BlockRequest {
-            ct_hash: ct_hash.clone(),
-            offset: 65536,
-            size: 131072,
+            chunks: vec![librevault_core::proto::BlockRequestItem {
+                ct_hash: ct_hash.clone(),
+                offset: 65536,
+                size: 131072,
+            }],
         })),
     };
 
@@ -64,9 +66,10 @@ fn block_request_roundtrip() {
     assert_eq!(decoded.folder_id, folder_id);
     match decoded.request.expect("request oneof") {
         sync_request::Request::BlockRequest(br) => {
-            assert_eq!(br.ct_hash, ct_hash);
-            assert_eq!(br.offset, 65536);
-            assert_eq!(br.size, 131072);
+            assert_eq!(br.chunks.len(), 1);
+            assert_eq!(br.chunks[0].ct_hash, ct_hash);
+            assert_eq!(br.chunks[0].offset, 65536);
+            assert_eq!(br.chunks[0].size, 131072);
         }
         other => panic!("unexpected variant: {other:?}"),
     }

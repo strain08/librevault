@@ -191,9 +191,7 @@ async fn uploader_serves_block_to_authenticated_peer() {
         .send(P2PCmd::SendBlockRequest {
             peer_id: node_a_peer_id,
             folder_id: folder_id.clone(),
-            ct_hash: ct_hash.clone(),
-            offset: 0,
-            size: 0,
+            ct_hashes: vec![ct_hash.clone()],
         })
         .await
         .unwrap();
@@ -288,9 +286,7 @@ async fn uploader_rejects_unauthenticated_peer() {
         .send(P2PCmd::SendBlockRequest {
             peer_id: fake_peer,
             folder_id: folder_id_b.clone(),
-            ct_hash: ct_hash.clone(),
-            offset: 0,
-            size: 0,
+            ct_hashes: vec![ct_hash.clone()],
         })
         .await;
 

@@ -161,9 +161,13 @@ pub enum P2PCmd {
     SendBlockRequest {
         peer_id: PeerId,
         folder_id: Vec<u8>,
-        ct_hash: Vec<u8>,
-        offset: u32,
-        size: u32,
+        ct_hashes: Vec<Vec<u8>>,
+    },
+    /// Send a push `BlockReply` to `peer_id` via the sync protocol (§3.8c).
+    SendPushBlockReply {
+        peer_id: PeerId,
+        folder_id: Vec<u8>,
+        reply: BlockReply,
     },
     /// Register the Downloader command channel for a folder.
     ///
@@ -423,9 +427,9 @@ struct SwarmState {
     listen_addrs: Vec<Multiaddr>,
     /// Reverse index: gossipsub TopicHash → folder_id for fast message routing.
     topic_index: HashMap<gossipsub::TopicHash, Vec<u8>>,
-    /// Maps outstanding `BlockRequest` OutboundRequestIds to `(peer_id, folder_id, ct_hash)`
+    /// Maps outstanding `BlockRequest` OutboundRequestIds to `(peer_id, folder_id, ct_hashes)`
     /// so that `OutboundFailure` can forward `BlockFailed` to the correct Downloader.
-    pending_block_reqs: HashMap<request_response::OutboundRequestId, (PeerId, Vec<u8>, Vec<u8>)>,
+    pending_block_reqs: HashMap<request_response::OutboundRequestId, (PeerId, Vec<u8>, Vec<Vec<u8>>)>,
     peer_book: PeerBook,
 }
 
@@ -570,7 +574,7 @@ pub fn spawn_p2p(id_keys: Keypair, folders: Vec<FolderConfig>) -> P2PHandle {
                             let state_guard = state_for_task.lock().await;
                             publish_have_chunk(&mut swarm, &state_guard, &folder_id, ct_hash);
                         }
-                        Some(P2PCmd::SendBlockRequest { peer_id, folder_id, ct_hash, offset, size }) => {
+                        Some(P2PCmd::SendBlockRequest { peer_id, folder_id, ct_hashes }) => {
                             let mut state_guard = state_for_task.lock().await;
                             // §2.9: do not send block requests to a peer that is choking us.
                             let peer_choking = state_guard
@@ -581,32 +585,43 @@ pub fn spawn_p2p(id_keys: Keypair, folders: Vec<FolderConfig>) -> P2PHandle {
                                 .unwrap_or(false);
                             if peer_choking {
                                 debug!(
-                                    "SendBlockRequest: peer {} is choking us for folder {} — dropping ct_hash {}",
+                                    "SendBlockRequest: peer {} is choking us for folder {} — dropping {} hashes",
                                     peer_id,
                                     hex::encode(&folder_id),
-                                    hex::encode(&ct_hash),
+                                    ct_hashes.len(),
                                 );
                                 // Notify Downloader so it can re-queue.
                                 if let Some(fs) = state_guard.folders.get(&folder_id) {
                                     if let Some(tx) = &fs.downloader_tx {
-                                        let _ = tx.try_send(DownloaderCmd::BlockFailed {
-                                            peer_id,
-                                            ct_hash,
-                                        });
+                                        for ct_hash in ct_hashes {
+                                            let _ = tx.try_send(DownloaderCmd::BlockFailed {
+                                                peer_id,
+                                                ct_hash,
+                                            });
+                                        }
                                     }
                                 }
                             } else {
                                 let req = SyncRequest {
                                     folder_id: folder_id.clone(),
                                     request: Some(sync_request::Request::BlockRequest(BlockRequest {
-                                        ct_hash: ct_hash.clone(),
-                                        offset,
-                                        size,
+                                        chunks: ct_hashes.iter().map(|h| librevault_core::proto::BlockRequestItem {
+                                            ct_hash: h.clone(),
+                                            offset: 0,
+                                            size: 0,
+                                        }).collect(),
                                     })),
                                 };
                                 let req_id = swarm.behaviour_mut().sync.send_request(&peer_id, req);
-                                state_guard.pending_block_reqs.insert(req_id, (peer_id, folder_id, ct_hash));
+                                state_guard.pending_block_reqs.insert(req_id, (peer_id, folder_id, ct_hashes));
                             }
+                        }
+                        Some(P2PCmd::SendPushBlockReply { peer_id, folder_id, reply }) => {
+                            let req = SyncRequest {
+                                folder_id,
+                                request: Some(sync_request::Request::BlockReply(reply)),
+                            };
+                            swarm.behaviour_mut().sync.send_request(&peer_id, req);
                         }
                         Some(P2PCmd::RegisterDownloader { folder_id, tx }) => {
                             let mut state_guard = state_for_task.lock().await;
@@ -1279,6 +1294,27 @@ fn handle_sync_event(
                     let cmd_tx = cmd_tx.clone();
                     tokio::spawn(on_block_request(state_arc, peer, folder_id, block_req, channel, cmd_tx));
                 }
+                Some(sync_request::Request::BlockReply(block_reply)) => {
+                    // ack — empty SyncResponse
+                    let ack = SyncResponse { folder_id: folder_id.clone(), response: None };
+                    let _ = swarm.behaviour_mut().sync.send_response(channel, ack);
+
+                    debug!(
+                        "BlockReply (push) from {peer} for folder {} ct_hash={}",
+                        hex::encode(&folder_id),
+                        hex::encode(&block_reply.ct_hash),
+                    );
+                    if let Some(fs) = state.folders.get(&folder_id) {
+                        if let Some(tx) = &fs.downloader_tx {
+                            let _ = tx.try_send(DownloaderCmd::BlockReceived {
+                                folder_id,
+                                peer_id: peer,
+                                ct_hash: block_reply.ct_hash,
+                                data: block_reply.data,
+                            });
+                        }
+                    }
+                }
                 Some(sync_request::Request::Choke(_)) => {
                     let ack = SyncResponse { folder_id: folder_id.clone(), response: None };
                     let _ = swarm.behaviour_mut().sync.send_response(channel, ack);
@@ -1329,25 +1365,8 @@ fn handle_sync_event(
                 Some(sync_response::Response::MetaReply(meta_reply)) => {
                     on_meta_reply(state, peer, &folder_id, meta_reply);
                 }
-                Some(sync_response::Response::BlockReply(block_reply)) => {
-                    debug!(
-                        "BlockReply from {peer} for folder {} ct_hash={}",
-                        hex::encode(&folder_id),
-                        hex::encode(&block_reply.ct_hash),
-                    );
-                    if let Some(fs) = state.folders.get(&folder_id) {
-                        if let Some(tx) = &fs.downloader_tx {
-                            let _ = tx.try_send(DownloaderCmd::BlockReceived {
-                                folder_id,
-                                peer_id: peer,
-                                ct_hash: block_reply.ct_hash,
-                                data: block_reply.data,
-                            });
-                        }
-                    }
-                }
                 None => {
-                    warn!("Empty SyncResponse from {peer} for folder {}", hex::encode(&folder_id));
+                    debug!("Empty SyncResponse (ack) from {peer} for folder {}", hex::encode(&folder_id));
                 }
             }
         }
@@ -1355,13 +1374,15 @@ fn handle_sync_event(
         request_response::Event::OutboundFailure { peer, request_id, error, .. } => {
             warn!("Sync send failure to {peer}: {error}");
             // If this was a BlockRequest, notify the Downloader so it can re-queue.
-            if let Some((fail_peer, folder_id, ct_hash)) = state.pending_block_reqs.remove(&request_id) {
+            if let Some((fail_peer, folder_id, ct_hashes)) = state.pending_block_reqs.remove(&request_id) {
                 if let Some(fs) = state.folders.get(&folder_id) {
                     if let Some(tx) = &fs.downloader_tx {
-                        let _ = tx.try_send(DownloaderCmd::BlockFailed {
-                            peer_id: fail_peer,
-                            ct_hash,
-                        });
+                        for ct_hash in ct_hashes {
+                            let _ = tx.try_send(DownloaderCmd::BlockFailed {
+                                peer_id: fail_peer,
+                                ct_hash,
+                            });
+                        }
                     }
                 }
             }
@@ -1388,12 +1409,29 @@ async fn on_block_request(
     channel: request_response::ResponseChannel<SyncResponse>,
     cmd_tx: mpsc::Sender<P2PCmd>,
 ) {
-    let reply = build_block_reply(&state, &peer, &folder_id, &block_req).await;
-    let response = SyncResponse {
-        folder_id,
-        response: reply.map(|r| sync_response::Response::BlockReply(r)),
+    // §3.8c: ACK immediately. request_response requires exactly one send_response.
+    let ack = SyncResponse {
+        folder_id: folder_id.clone(),
+        response: None,
     };
-    let _ = cmd_tx.send(P2PCmd::SendSyncResponse { channel, response }).await;
+    let _ = cmd_tx.send(P2PCmd::SendSyncResponse { channel, response: ack }).await;
+
+    debug!(
+        "Processing BlockRequest batch of {} chunks from {peer} for folder {}",
+        block_req.chunks.len(),
+        hex::encode(&folder_id),
+    );
+
+    // Process each chunk in the batch and send as push BlockReply.
+    for item in block_req.chunks {
+        if let Some(reply) = build_block_reply(&state, &peer, &folder_id, &item.ct_hash, item.offset, item.size).await {
+            let _ = cmd_tx.send(P2PCmd::SendPushBlockReply {
+                peer_id: peer,
+                folder_id: folder_id.clone(),
+                reply,
+            }).await;
+        }
+    }
 }
 
 /// Inner fallible logic for `on_block_request`. Returns `Some(BlockReply)` on success,
@@ -1402,9 +1440,11 @@ async fn build_block_reply(
     state: &Arc<tokio::sync::Mutex<SwarmState>>,
     peer: &PeerId,
     folder_id: &[u8],
-    block_req: &BlockRequest,
+    ct_hash_bytes: &[u8],
+    offset: u32,
+    _size: u32, // size=0 means full chunk; currently only full chunks supported.
 ) -> Option<BlockReply> {
-    let ct_hash = ReferenceHash { multihash: block_req.ct_hash.clone() };
+    let ct_hash = ReferenceHash { multihash: ct_hash_bytes.to_vec() };
 
     // 1. Resolve ct_hash → ChunkMetadata and clone everything needed for async work.
     //    The lock is released before any I/O so the swarm event loop is not stalled.
@@ -1452,7 +1492,7 @@ async fn build_block_reply(
     let enc_meta = chunk_md.encryption_metadata.or_else(|| {
         warn!(
             "on_block_request: ChunkMetadata missing encryption_metadata for ct_hash {}",
-            hex::encode(&block_req.ct_hash)
+            hex::encode(ct_hash_bytes)
         );
         None
     })?;
@@ -1463,7 +1503,7 @@ async fn build_block_reply(
         Err(e) => {
             debug!(
                 "on_block_request: chunk {} not available in storage: {e:?}",
-                hex::encode(&block_req.ct_hash)
+                hex::encode(ct_hash_bytes)
             );
             return None;
         }
@@ -1482,8 +1522,8 @@ async fn build_block_reply(
     }
 
     Some(BlockReply {
-        ct_hash: block_req.ct_hash.clone(),
-        offset: block_req.offset,
+        ct_hash: ct_hash_bytes.to_vec(),
+        offset,
         data: enc_data.ciphertext,
     })
 }

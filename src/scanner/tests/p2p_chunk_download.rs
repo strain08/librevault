@@ -127,7 +127,7 @@ async fn downloader_decrypt_and_store_chunk() {
         .expect("p2p channel must not close");
 
     let req_ct_hash = match &block_req {
-        P2PCmd::SendBlockRequest { ct_hash, .. } => ct_hash.clone(),
+        P2PCmd::SendBlockRequest { ct_hashes, .. } => ct_hashes[0].clone(),
         _ => panic!("Expected SendBlockRequest"),
     };
     assert_eq!(req_ct_hash, ct_hash, "BlockRequest must target the correct ct_hash");
@@ -318,8 +318,10 @@ async fn downloader_schedules_rarer_chunk_first() {
     let mut requests: Vec<Vec<u8>> = Vec::new();
     let deadline = Duration::from_millis(500);
     while let Ok(Some(cmd)) = timeout(deadline, p2p_rx.recv()).await {
-        if let P2PCmd::SendBlockRequest { ct_hash, .. } = cmd {
-            requests.push(ct_hash);
+        if let P2PCmd::SendBlockRequest { ct_hashes, .. } = cmd {
+            for ct_hash in ct_hashes {
+                requests.push(ct_hash);
+            }
         }
     }
 

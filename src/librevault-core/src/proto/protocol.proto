@@ -51,10 +51,14 @@ message MetaReply {
   repeated librevault.meta.v2.ChunkMetadata chunk_mds  = 4;
 }
 
-message BlockRequest {
+message BlockRequestItem {
   bytes  ct_hash = 1;  // SHA3-256 of the encrypted chunk
-  uint32 offset  = 2;
-  uint32 size    = 3;
+  uint32 offset  = 2;  // 0 = start of chunk
+  uint32 size    = 3;  // 0 = full chunk
+}
+
+message BlockRequest {
+  repeated BlockRequestItem chunks = 1;
 }
 
 message BlockReply {
@@ -83,12 +87,13 @@ message NotInterestedSignal {}
 message SyncRequest {
   bytes folder_id = 1;
   oneof request {
-    MetaRequest        meta_request  = 2;
-    BlockRequest       block_request = 3;
-    ChokeSignal        choke         = 4;
-    UnchokeSignal      unchoke       = 5;
-    InterestedSignal   interested    = 6;
+    MetaRequest         meta_request   = 2;
+    BlockRequest        block_request  = 3;
+    ChokeSignal         choke          = 4;
+    UnchokeSignal       unchoke        = 5;
+    InterestedSignal    interested     = 6;
     NotInterestedSignal not_interested = 7;
+    BlockReply          block_reply    = 8; // push path for batch replies
   }
 }
 
