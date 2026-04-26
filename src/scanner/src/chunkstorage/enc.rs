@@ -32,7 +32,7 @@ use librevault_core::proto::meta::{EncryptedData, EncryptionMetadata};
 use librevault_core::proto::ReferenceHash;
 use librevault_core::secret::Secret;
 use prost::Message;
-use rocksdb::DB;
+use rocksdb::{DB, IteratorMode, PrefixRange, ReadOptions};
 use tracing::trace;
 
 use crate::chunkstorage::{ChunkLocationHint, ChunkProvider, ChunkSink, ChunkStorageError, QueryResult};
@@ -60,6 +60,33 @@ impl EncStorage {
     pub fn get_raw(&self, hash: &ReferenceHash) -> Result<Option<Vec<u8>>, ChunkStorageError> {
         self.db
             .get(self.db_key(hash))
+            .map_err(|e| ChunkStorageError::InternalError(Box::new(e)))
+    }
+
+    /// Return all chunk-metadata reference hashes currently stored (for GC).
+    pub fn iter_all_refs(&self) -> Vec<ReferenceHash> {
+        let prefix = KEY_PREFIX.as_bytes();
+        let mut opts = ReadOptions::default();
+        opts.set_prefix_same_as_start(true);
+        opts.set_iterate_range(PrefixRange(KEY_PREFIX));
+        let iter = self.db.iterator_opt(
+            IteratorMode::From(prefix, rocksdb::Direction::Forward),
+            opts,
+        );
+        iter.filter_map(|item| {
+            let (key, _) = item.ok()?;
+            if !key.starts_with(prefix) {
+                return None;
+            }
+            let hash_bytes = key[prefix.len()..].to_vec();
+            Some(ReferenceHash { multihash: hash_bytes })
+        })
+        .collect()
+    }
+
+    pub fn delete(&self, hash: &ReferenceHash) -> Result<(), ChunkStorageError> {
+        self.db
+            .delete(self.db_key(hash))
             .map_err(|e| ChunkStorageError::InternalError(Box::new(e)))
     }
 }

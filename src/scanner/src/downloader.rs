@@ -257,7 +257,24 @@ impl DownloaderState {
                     already_done.insert(ct_hash);
                 }
                 None => {
-                    self.needed_chunks.insert(ct_hash, DownloadState::Needed);
+                    // Pre-check EncStorage: if the chunk was downloaded in a prior
+                    // session it is already persisted — no peer request needed.
+                    let already_in_enc = if let Some(enc) = &self.enc_storage {
+                        if let Some(cm) = self.ct_to_chunk_md.get(&ct_hash) {
+                            let (_, chunk_md_refh) = cm.reference();
+                            enc.get_raw(&chunk_md_refh).ok().flatten().is_some()
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    if already_in_enc {
+                        self.needed_chunks.insert(ct_hash.clone(), DownloadState::Done);
+                        already_done.insert(ct_hash);
+                    } else {
+                        self.needed_chunks.insert(ct_hash, DownloadState::Needed);
+                    }
                 }
                 Some(_) => {} // Already Needed or InFlight — leave it.
             }

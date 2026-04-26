@@ -8,6 +8,7 @@ pub mod assembler;
 pub mod bucket;
 pub mod downloader;
 pub mod conflict;
+pub mod gc;
 pub mod chunkstorage;
 pub mod path_index;
 pub mod datastream_storage;

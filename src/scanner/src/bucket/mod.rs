@@ -22,7 +22,8 @@ use std::time::{Duration, Instant, SystemTime};
 
 use librevault_core::indexer::reference::ReferenceMaker;
 use librevault_core::path::PointerPath;
-use librevault_core::proto::{ObjectMetadata, ReferenceHash};
+use librevault_core::proto::{ObjectMetadata, ReferenceHash, Snapshot};
+use librevault_core::proto::snapshot::Type as SnapshotType;
 use prost::Message as _;
 use migration::{Migrator, MigratorTrait};
 use rocksdb::{DBCompressionType, Options, DB};
@@ -156,6 +157,7 @@ struct BucketState {
     /// SignedMeta storage — used to sign and persist ObjectMetadata, and to
     /// serve MetaRequest replies via the shared Arc passed to the P2P layer.
     meta_store: Option<Arc<SignedMetaStorage>>,
+    enc_storage: Option<Arc<EncStorage>>,
     /// PointerPath bytes of paths whose next watcher `Deleted` event should be
     /// suppressed because the deletion was performed by remote assembly, not by
     /// the local user.  Prevents B from creating a local deletion snapshot with
@@ -325,6 +327,7 @@ pub async fn spawn_bucket(
         folder_id,
         p2p_cmd_tx,
         meta_store,
+        enc_storage,
         suppressed_deletions: HashSet::new(),
     };
 
@@ -392,9 +395,44 @@ async fn run_bucket(
                         // We mark the path so process_ready_change skips it — preventing
                         // B from creating a local deletion snapshot with a timestamp newer
                         // than A's, which would cause a false conflict on resurrection.
-                        if let Some((path_bytes, del_mtime)) = suppressed {
+                        if let Some(del_meta) = suppressed {
+                            let path_bytes = del_meta.path.clone();
+                            let del_mtime = del_meta.filetimes.as_ref().map(|ft| ft.mtime).unwrap_or(0);
                             state.suppressed_deletions.insert(path_bytes.clone());
                             state.path_index.upsert(&path_bytes, del_mtime).await;
+
+                            // Record the remote deletion in our local snapshot chain.
+                            // Without this, last_snapshot_ref stays pointing at the
+                            // pre-deletion file snapshot, so a same-content resurrection
+                            // from a peer is incorrectly classified as Identical and dropped.
+                            let obj_ref = state.objstore.put_entity(&del_meta);
+                            let del_snap = Snapshot {
+                                parents: state.last_snapshot_ref.iter().cloned().collect(),
+                                r#type: SnapshotType::Delta as i32,
+                                object_md: vec![obj_ref],
+                                datastream: vec![],
+                            };
+                            let snap_ref = state.snapstore.put_entity(&del_snap);
+                            info!(
+                                "[bucket] recorded remote deletion in snapshot chain → {}",
+                                hex::encode(&snap_ref.multihash[..4]),
+                            );
+                            state.last_snapshot_ref = Some(snap_ref);
+
+                            // GC: prune orphaned EncStorage chunks from the deleted file.
+                            if let Some(enc) = &state.enc_storage {
+                                let deleted = crate::gc::collect_enc_chunks(
+                                    &state.snapstore,
+                                    &state.objstore,
+                                    &state.dss,
+                                    enc,
+                                    state.last_snapshot_ref.as_ref(),
+                                ).await;
+                                if deleted > 0 {
+                                    info!("[bucket] GC removed {deleted} orphaned enc chunks");
+                                }
+                            }
+
                             // Clear any already-queued pending debounce entry for this path.
                             if let Ok(abs) = PointerPath::from(path_bytes).as_path(Some(&state.root)) {
                                 pending.remove(&abs);
@@ -747,15 +785,16 @@ async fn request_or_assemble(state: &BucketState, meta: ObjectMetadata) {
 /// Conflict → resolve (LWT or hash-order), write winner, write conflict copy
 /// of the local version when remote wins (Phase 2.7 needed for the reverse).
 ///
-/// Returns `Some((path_bytes, del_mtime))` when a remote *deletion* was
-/// assembled so the caller can suppress the resulting watcher echo.
+/// Returns `Some(del_meta)` when a remote *deletion* was assembled so the
+/// caller can suppress the resulting watcher echo and record the deletion in
+/// the local snapshot chain.
 async fn apply_remote_meta(
     state: &BucketState,
     remote_meta: ObjectMetadata,
     all_peers_lwt_capable: bool,
     remote_device_name: &str,
     remote_short_peer_id: &str,
-) -> Option<(Vec<u8>, i64)> {
+) -> Option<ObjectMetadata> {
     use librevault_core::proto::object_metadata::ObjectType;
     let remote_mtime = remote_meta.filetimes.as_ref().map(|ft| ft.mtime).unwrap_or(0);
     tracing::info!(
@@ -778,11 +817,9 @@ async fn apply_remote_meta(
         ConflictOutcome::NewPath | ConflictOutcome::NoConflict => {
             tracing::info!("[apply_remote_meta] → NewPath/NoConflict, assembling");
             let is_deletion = remote_meta.r#type == ObjectType::Deleted as i32;
-            let path_bytes = remote_meta.path.clone();
-            let del_mtime = remote_mtime;
-            request_or_assemble(state, remote_meta).await;
+            request_or_assemble(state, remote_meta.clone()).await;
             if is_deletion {
-                return Some((path_bytes, del_mtime));
+                return Some(remote_meta);
             }
         }
         ConflictOutcome::Conflict { local_meta, remote_meta: remote } => {
@@ -831,11 +868,10 @@ async fn apply_remote_meta(
                     tracing::warn!("apply_remote_meta: write conflict copy failed: {e}");
                 }
                 let is_deletion = resolution.winner.r#type == ObjectType::Deleted as i32;
-                let path_bytes = resolution.winner.path.clone();
-                let del_mtime = resolution.winner.filetimes.as_ref().map(|ft| ft.mtime).unwrap_or(0);
-                request_or_assemble(state, resolution.winner).await;
+                let winner = resolution.winner;
+                request_or_assemble(state, winner.clone()).await;
                 if is_deletion {
-                    return Some((path_bytes, del_mtime));
+                    return Some(winner);
                 }
             } else {
                 // Local version wins. Remote is the loser.
