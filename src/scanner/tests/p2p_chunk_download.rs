@@ -24,7 +24,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use libp2p::PeerId;
-use librevault_core::chunk::ChunkProvider;
+use librevault_core::chunk::{ChunkProvider, ChunkSink};
 use librevault_core::encryption::EncryptedDataExt;
 use librevault_core::indexer::chunk_metadata::ChunkMetadataIndexer;
 use librevault_core::indexer::reference::ReferenceMaker;
@@ -162,6 +162,85 @@ async fn downloader_decrypt_and_store_chunk() {
         .await
         .expect("plaintext must be in MemoryStorage");
     assert_eq!(result.chunk, plaintext_bytes, "stored plaintext must match original");
+}
+
+/// Verify that when EncStorage is provided, the downloader persists chunks to it
+/// (using put_raw) and then evicts them from MemoryStorage to save RAM.
+#[tokio::test(flavor = "multi_thread")]
+async fn downloader_persists_to_enc_storage() {
+    let secret = Secret::random();
+    let folder_id = secret.get_id();
+    let peer_id = PeerId::random();
+
+    let plaintext = b"large chunk for disk persistence";
+    let (ct_hash, cm, ciphertext, plaintext_bytes) = make_chunk(plaintext, &secret);
+    let (_, chunk_md_refh) = cm.reference();
+
+    let mem = Arc::new(MemoryStorage::with_default_budget());
+    let dir = TempDir::new().unwrap();
+    let db = open_tmp_db(&dir);
+    
+    // Setup EncStorage
+    let enc_db_path = dir.path().join("enc.db");
+    let mut enc_opts = Options::default();
+    enc_opts.create_if_missing(true);
+    let enc_db = Arc::new(DB::open(&enc_opts, &enc_db_path).unwrap());
+    let enc = Arc::new(scanner::chunkstorage::enc::EncStorage::new(enc_db, secret.clone()));
+
+    let (bucket_tx, mut bucket_rx) = mpsc::channel::<BucketCmd>(16);
+    let (p2p_tx, _p2p_rx) = mpsc::channel::<P2PCmd>(16);
+
+    let mut secrets = HashMap::new();
+    secrets.insert(folder_id.clone(), secret.clone());
+
+    let dl = spawn_downloader(db, Arc::clone(&mem), Some(Arc::clone(&enc)), bucket_tx, p2p_tx, secrets);
+
+    // 1. Request chunk
+    let meta = ObjectMetadata {
+        r#type: ObjectType::File as i32,
+        path: b"persist.bin".to_vec(),
+        content: Some(Content::StreamRef(ReferenceHash { multihash: vec![7, 7, 7] })),
+        ..Default::default()
+    };
+    dl.cmd_tx
+        .send(DownloaderCmd::NeedChunks {
+            folder_id: folder_id.clone(),
+            meta,
+            chunk_mds: vec![(ct_hash.clone(), cm.clone())],
+        })
+        .await
+        .unwrap();
+
+    // 2. Peer has chunk
+    dl.cmd_tx
+        .send(DownloaderCmd::PeerHasChunk {
+            folder_id: folder_id.clone(),
+            peer_id,
+            ct_hash: ct_hash.clone(),
+        })
+        .await
+        .unwrap();
+
+    // 3. Receive block
+    dl.cmd_tx
+        .send(DownloaderCmd::BlockReceived {
+            folder_id: folder_id.clone(),
+            peer_id,
+            ct_hash: ct_hash.clone(),
+            data: ciphertext,
+        })
+        .await
+        .unwrap();
+
+    // 4. Expect AssembleNow
+    let _ = timeout(Duration::from_secs(3), bucket_rx.recv()).await.unwrap();
+
+    // 5. Verify it's in EncStorage
+    let res = enc.get(&chunk_md_refh, None).await.expect("must be in EncStorage");
+    assert_eq!(res.chunk, plaintext_bytes);
+
+    // 6. Verify it was EVICTED from MemoryStorage (downloader does this on success)
+    assert!(!mem.has(&chunk_md_refh).await.unwrap(), "must be evicted from memory");
 }
 
 /// A BlockReply with corrupted ciphertext must be rejected: ct_hash mismatch

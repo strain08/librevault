@@ -27,8 +27,8 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use librevault_core::encryption::{EncryptedDataExt, Initialize};
-use librevault_core::indexer::reference::ReferenceExt;
 use librevault_core::proto::meta::encryption_metadata::{AesGcmSivAlgorithm, Algorithm};
+
 use librevault_core::proto::meta::{EncryptedData, EncryptionMetadata};
 use librevault_core::proto::ReferenceHash;
 use librevault_core::secret::Secret;
@@ -183,12 +183,10 @@ impl ChunkSink for EncStorage {
             )))
         })?;
 
-        // Rule 3: verify hash by decrypting before storing raw.
-        let plaintext = data.decrypt(sym_key).ok_or(ChunkStorageError::HashMismatch)?;
-        let actual_hash = ReferenceHash::from_serialized(&plaintext);
-        if &actual_hash != hash {
-            return Err(ChunkStorageError::HashMismatch);
-        }
+        // Rule 3: verify integrity by decrypting before storing raw.
+        // We cannot verify against `hash` because it's the ChunkMetadata hash, 
+        // not the plaintext hash. The Downloader already verified Rule 3.
+        let _plaintext = data.decrypt(sym_key).ok_or(ChunkStorageError::HashMismatch)?;
 
         let serialized = data.encode_to_vec();
         self.db
@@ -333,17 +331,18 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let db = Arc::new(DB::open_default(temp.path()).unwrap());
         let secret = Secret::random();
-        let sym_key = secret.get_symmetric_key().unwrap();
         let enc = EncStorage::new(db.clone(), secret.clone());
 
         let data = b"hello ciphertext optimization".to_vec();
-        let hash = ReferenceHash::from_serialized(&data);
+        // Use a "fake" metadata hash that is DIFFERENT from the plaintext hash.
+        let meta_hash = ReferenceHash::from_serialized(b"fake metadata");
+        let _plaintext_hash = ReferenceHash::from_serialized(&data);
 
         // 1. Put normal plaintext.
-        enc.put(&hash, data.clone()).await.unwrap();
+        enc.put(&meta_hash, data.clone()).await.unwrap();
 
         // 2. Get ciphertext.
-        let ct = enc.get_ciphertext(&hash).await.unwrap().expect("should have ciphertext");
+        let ct = enc.get_ciphertext(&meta_hash).await.unwrap().expect("should have ciphertext");
         assert!(!ct.is_empty());
         assert_ne!(ct, data); // should be encrypted
 
@@ -353,16 +352,16 @@ mod tests {
         let enc2 = EncStorage::new(db2, secret);
 
         // We need the full EncryptedData proto to call put_raw.
-        let raw_proto = enc.get_raw(&hash).unwrap().expect("should have raw proto");
+        let raw_proto = enc.get_raw(&meta_hash).unwrap().expect("should have raw proto");
         let enc_data = librevault_core::proto::EncryptedData::decode(raw_proto.as_slice()).unwrap();
 
-        enc2.put_raw(&hash, enc_data).await.unwrap();
+        enc2.put_raw(&meta_hash, enc_data).await.unwrap();
 
         // 4. Verify we can get it back.
-        let result = enc2.get(&hash, None).await.unwrap();
+        let result = enc2.get(&meta_hash, None).await.unwrap();
         assert_eq!(result.chunk, data);
 
-        let ct2 = enc2.get_ciphertext(&hash).await.unwrap().expect("should have ciphertext");
+        let ct2 = enc2.get_ciphertext(&meta_hash).await.unwrap().expect("should have ciphertext");
         assert_eq!(ct, ct2); // should be the SAME ciphertext (no re-encryption)
     }
 }
