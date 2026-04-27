@@ -892,6 +892,18 @@ async fn apply_remote_meta(
             );
         }
         ConflictOutcome::NewPath => {
+            // Guard: the snapshot chain has no entry for this path, but the file
+            // may already exist on disk (e.g. both sides wrote offline and the
+            // local indexer hasn't snapshotted it yet on this restart).
+            // Defer until the indexer emits SnapshotCreated so detect() can
+            // correctly classify as Conflict rather than NewPath.
+            if has_pending_local_edit(state, &remote_meta.path).await {
+                tracing::info!(
+                    "[apply_remote_meta] → NewPath deferred (local file on disk, not yet indexed) path={}",
+                    hex::encode(&remote_meta.path),
+                );
+                return ApplyOutcome::Deferred;
+            }
             tracing::info!("[apply_remote_meta] → NewPath, assembling");
             let is_deletion = remote_meta.r#type == ObjectType::Deleted as i32;
             request_or_assemble(state, remote_meta.clone()).await;
@@ -993,15 +1005,14 @@ async fn apply_remote_meta(
     ApplyOutcome::Nothing
 }
 
-/// Return `true` when the file's disk mtime is strictly greater than what the
-/// path index recorded after the last successful snapshot.  This indicates the
-/// local indexer has accepted a watcher event for this path but has not yet
-/// emitted `SnapshotCreated` — i.e. a local edit is in-flight.
+/// Return `true` when the local file exists on disk and either:
+/// - has never been indexed (path_index has no entry — in-flight first-time index), or
+/// - its disk mtime is strictly ahead of the path index (in-flight re-index).
+///
+/// Both conditions mean a local edit has been accepted by the watcher but
+/// `SnapshotCreated` has not yet fired.  Applying a remote meta now would
+/// silently overwrite uncommitted local work.
 async fn has_pending_local_edit(state: &BucketState, path_bytes: &[u8]) -> bool {
-    let stored_mtime = match state.path_index.get_mtime(path_bytes).await {
-        Some(m) => m,
-        None => return false, // path never indexed locally — treat as NewPath, not pending edit
-    };
     let abs_path = match PointerPath::from(path_bytes.to_vec()).as_path(Some(&state.root)) {
         Ok(p) => p,
         Err(_) => return false,
@@ -1012,9 +1023,12 @@ async fn has_pending_local_edit(state: &BucketState, path_bytes: &[u8]) -> bool 
         .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
     {
         Some(d) => d.as_nanos() as i64,
-        None => return false,
+        None => return false, // file absent on disk — no local version to protect
     };
-    disk_mtime > stored_mtime
+    match state.path_index.get_mtime(path_bytes).await {
+        None => true,               // file on disk but never snapshotted → first-time index pending
+        Some(stored) => disk_mtime > stored, // disk ahead of last snapshot → re-index pending
+    }
 }
 
 /// Return a human-readable local device name for conflict-copy filenames.
