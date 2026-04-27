@@ -285,10 +285,16 @@ pub async fn spawn_bucket(
                 folder_id: fid.clone(),
                 tx: dl.cmd_tx.clone(),
             });
+
+            let uploader_store = Arc::new(ChainStorage::new(vec![
+                enc_storage.clone().unwrap() as Arc<dyn ChunkProvider>,
+                Arc::new(OpenStorage::new(ms.clone(), dss.clone())),
+            ]));
             let _ = p2p_tx.try_send(P2PCmd::RegisterUploader {
                 folder_id: fid.clone(),
                 dss: dss.clone(),
-                chunk_store: Arc::new(OpenStorage::new(ms.clone(), dss.clone())),
+                chunk_store: uploader_store,
+                enc_storage: enc_storage.clone(),
             });
             // Register the bucket cmd channel for MetaReply forwarding.
             let _ = p2p_tx.try_send(P2PCmd::RegisterBucket {

@@ -45,6 +45,18 @@ impl ChunkProvider for ChainStorage {
         }
         Err(ChunkStorageError::ChunkNotFound)
     }
+
+    async fn get_ciphertext(
+        &self,
+        hash: &ReferenceHash,
+    ) -> Result<Option<Vec<u8>>, ChunkStorageError> {
+        for provider in &self.providers {
+            if let Some(ct) = provider.get_ciphertext(hash).await? {
+                return Ok(Some(ct));
+            }
+        }
+        Ok(None)
+    }
 }
 
 #[cfg(test)]

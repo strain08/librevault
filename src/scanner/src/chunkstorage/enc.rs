@@ -27,6 +27,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use librevault_core::encryption::{EncryptedDataExt, Initialize};
+use librevault_core::indexer::reference::ReferenceExt;
 use librevault_core::proto::meta::encryption_metadata::{AesGcmSivAlgorithm, Algorithm};
 use librevault_core::proto::meta::{EncryptedData, EncryptionMetadata};
 use librevault_core::proto::ReferenceHash;
@@ -121,6 +122,20 @@ impl ChunkProvider for EncStorage {
         trace!("EncStorage::get {hash:?} -> {} bytes", plaintext.len());
         Ok(QueryResult { chunk: plaintext, hint: ChunkLocationHint::Empty })
     }
+
+    async fn get_ciphertext(
+        &self,
+        hash: &ReferenceHash,
+    ) -> Result<Option<Vec<u8>>, ChunkStorageError> {
+        let raw = self.get_raw(hash)?;
+        if let Some(bytes) = raw {
+            let enc_data = EncryptedData::decode(bytes.as_slice())
+                .map_err(|e| ChunkStorageError::InternalError(Box::new(e)))?;
+            Ok(Some(enc_data.ciphertext))
+        } else {
+            Ok(None)
+        }
+    }
 }
 
 #[async_trait]
@@ -151,6 +166,36 @@ impl ChunkSink for EncStorage {
             .map_err(|e| ChunkStorageError::InternalError(Box::new(e)))?;
 
         trace!("EncStorage::put {hash:?} ({} plaintext bytes)", data.len());
+        Ok(())
+    }
+
+    async fn put_raw(&self, hash: &ReferenceHash, data: EncryptedData) -> Result<(), ChunkStorageError> {
+        let key = self.db_key(hash);
+
+        if self.db.get(&key).map_err(|e| ChunkStorageError::InternalError(Box::new(e)))?.is_some() {
+            return Ok(());
+        }
+
+        let sym_key = self.secret.get_symmetric_key().map_err(|_| {
+            ChunkStorageError::InternalError(Box::new(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "EncStorage::put_raw requires at least a Decrypter (B) secret",
+            )))
+        })?;
+
+        // Rule 3: verify hash by decrypting before storing raw.
+        let plaintext = data.decrypt(sym_key).ok_or(ChunkStorageError::HashMismatch)?;
+        let actual_hash = ReferenceHash::from_serialized(&plaintext);
+        if &actual_hash != hash {
+            return Err(ChunkStorageError::HashMismatch);
+        }
+
+        let serialized = data.encode_to_vec();
+        self.db
+            .put(&key, serialized)
+            .map_err(|e| ChunkStorageError::InternalError(Box::new(e)))?;
+
+        trace!("EncStorage::put_raw {hash:?} ({} bytes ciphertext)", data.ciphertext.len());
         Ok(())
     }
 
@@ -279,5 +324,45 @@ mod tests {
         let verifier = full_secret.derive('C').unwrap();
         let store_verifier = EncStorage::new(db, verifier);
         assert!(store_verifier.has(&hash).await.unwrap());
+    }
+
+    use super::*;
+
+    #[tokio::test]
+    async fn test_get_ciphertext_and_put_raw() {
+        let temp = tempfile::tempdir().unwrap();
+        let db = Arc::new(DB::open_default(temp.path()).unwrap());
+        let secret = Secret::random();
+        let sym_key = secret.get_symmetric_key().unwrap();
+        let enc = EncStorage::new(db.clone(), secret.clone());
+
+        let data = b"hello ciphertext optimization".to_vec();
+        let hash = ReferenceHash::from_serialized(&data);
+
+        // 1. Put normal plaintext.
+        enc.put(&hash, data.clone()).await.unwrap();
+
+        // 2. Get ciphertext.
+        let ct = enc.get_ciphertext(&hash).await.unwrap().expect("should have ciphertext");
+        assert!(!ct.is_empty());
+        assert_ne!(ct, data); // should be encrypted
+
+        // 3. Clear DB and try put_raw.
+        let temp2 = tempfile::tempdir().unwrap();
+        let db2 = Arc::new(DB::open_default(temp2.path()).unwrap());
+        let enc2 = EncStorage::new(db2, secret);
+
+        // We need the full EncryptedData proto to call put_raw.
+        let raw_proto = enc.get_raw(&hash).unwrap().expect("should have raw proto");
+        let enc_data = librevault_core::proto::EncryptedData::decode(raw_proto.as_slice()).unwrap();
+
+        enc2.put_raw(&hash, enc_data).await.unwrap();
+
+        // 4. Verify we can get it back.
+        let result = enc2.get(&hash, None).await.unwrap();
+        assert_eq!(result.chunk, data);
+
+        let ct2 = enc2.get_ciphertext(&hash).await.unwrap().expect("should have ciphertext");
+        assert_eq!(ct, ct2); // should be the SAME ciphertext (no re-encryption)
     }
 }

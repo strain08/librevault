@@ -62,7 +62,9 @@ use librevault_core::proto::{
 };
 
 use crate::bucket::BucketCmd;
+use crate::chunkstorage::enc::EncStorage;
 use crate::chunkstorage::ChunkProvider;
+use librevault_core::chunk::ChunkSink;
 use crate::datastream_storage::DataStreamStorage;
 use crate::downloader::DownloaderCmd;
 use crate::rdb::RocksDBObjectCRUD;
@@ -185,6 +187,7 @@ pub enum P2PCmd {
         folder_id: Vec<u8>,
         dss: Arc<DataStreamStorage>,
         chunk_store: Arc<dyn ChunkProvider>,
+        enc_storage: Option<Arc<EncStorage>>,
     },
     /// Send a `SyncResponse` back to a peer in response to a background request (§2.8).
     SendSyncResponse {
@@ -391,6 +394,8 @@ struct FolderState {
     dss: Option<Arc<DataStreamStorage>>,
     /// Chunk provider for serving blocks to peers (§2.8).
     chunk_store: Option<Arc<dyn ChunkProvider>>,
+    /// Optional ciphertext tier for direct uploader access.
+    enc_storage: Option<Arc<EncStorage>>,
     /// Channel to the folder's Downloader task (§2.7).  `None` until
     /// `P2PCmd::RegisterDownloader` is received from the bucket.
     downloader_tx: Option<mpsc::Sender<DownloaderCmd>>,
@@ -480,6 +485,7 @@ pub fn spawn_p2p(id_keys: Keypair, folders: Vec<FolderConfig>) -> P2PHandle {
                 meta_store: fc.meta_store,
                 dss: fc.dss,
                 chunk_store: fc.chunk_store,
+                enc_storage: None,
                 downloader_tx: None,
                 bucket_cmd_tx: None,
                 peer_choke: HashMap::new(),
@@ -638,7 +644,7 @@ pub fn spawn_p2p(id_keys: Keypair, folders: Vec<FolderConfig>) -> P2PHandle {
                                 );
                             }
                         }
-                        Some(P2PCmd::RegisterUploader { folder_id, dss, chunk_store }) => {
+                        Some(P2PCmd::RegisterUploader { folder_id, dss, chunk_store, enc_storage }) => {
                             let mut state_guard = state_for_task.lock().await;
                             if let Some(fs) = state_guard.folders.get_mut(&folder_id) {
                                 debug!(
@@ -647,6 +653,7 @@ pub fn spawn_p2p(id_keys: Keypair, folders: Vec<FolderConfig>) -> P2PHandle {
                                 );
                                 fs.dss = Some(dss);
                                 fs.chunk_store = Some(chunk_store);
+                                fs.enc_storage = enc_storage;
                             } else {
                                 warn!(
                                     "RegisterUploader: unknown folder {}",
@@ -1465,7 +1472,7 @@ async fn build_block_reply(
 
     // 1. Resolve ct_hash → ChunkMetadata and clone everything needed for async work.
     //    The lock is released before any I/O so the swarm event loop is not stalled.
-    let (chunk_md_refh, chunk_md, chunk_store, enc_key) = {
+    let (chunk_md_refh, chunk_md, chunk_store, enc_storage, enc_key) = {
         let state_guard = state.lock().await;
         let folder = state_guard.folders.get(folder_id)?;
 
@@ -1490,6 +1497,7 @@ async fn build_block_reply(
 
         let dss = folder.dss.as_ref()?;
         let chunk_store = folder.chunk_store.as_ref()?.clone();
+        let enc_storage = folder.enc_storage.clone();
 
         let chunk_md_refh = dss.resolve_chunk_md_by_ct_hash(&ct_hash)?;
         let chunk_md = dss.get_chunk_md(&chunk_md_refh)?;
@@ -1502,9 +1510,18 @@ async fn build_block_reply(
             }
         };
 
-        (chunk_md_refh, chunk_md, chunk_store, enc_key)
+        (chunk_md_refh, chunk_md, chunk_store, enc_storage, enc_key)
         // state_guard dropped here — lock released before any async I/O
     };
+
+    // 2. Try ciphertext tier first — eliminates decryption + re-encryption.
+    if let Ok(Some(ciphertext)) = chunk_store.get_ciphertext(&chunk_md_refh).await {
+        return Some(BlockReplyItem {
+            ct_hash: ct_hash_bytes.to_vec(),
+            offset,
+            data: ciphertext,
+        });
+    }
 
     let enc_meta = chunk_md.encryption_metadata.or_else(|| {
         warn!(
@@ -1514,7 +1531,7 @@ async fn build_block_reply(
         None
     })?;
 
-    // 2. Retrieve plaintext from storage (async disk I/O, no lock held).
+    // 3. Fallback: Retrieve plaintext from storage (async disk I/O, no lock held).
     let result = match chunk_store.get(&chunk_md_refh, None).await {
         Ok(r) => r,
         Err(e) => {
@@ -1526,7 +1543,7 @@ async fn build_block_reply(
         }
     };
 
-    // 3. Re-encrypt to reproduce the ciphertext matching ct_hash.
+    // 4. Re-encrypt to reproduce the ciphertext matching ct_hash.
     let enc_data = EncryptedData::encrypt(&result.chunk, &enc_key, enc_meta);
 
     let actual_ct_hash = ReferenceHash::from_serialized(&enc_data.ciphertext);
@@ -1536,6 +1553,11 @@ async fn build_block_reply(
             hex::encode(folder_id)
         );
         return None;
+    }
+
+    // 5. Cache result in EncStorage so the next request is served directly.
+    if let Some(enc) = enc_storage {
+        let _ = enc.put_raw(&chunk_md_refh, enc_data.clone()).await;
     }
 
     Some(BlockReplyItem {

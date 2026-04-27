@@ -21,7 +21,7 @@ use std::path::PathBuf;
 use async_trait::async_trait;
 use thiserror::Error;
 
-use crate::proto::meta::ReferenceHash;
+use crate::proto::meta::{EncryptedData, ReferenceHash};
 
 /// Errors that chunk storage operations can produce.
 #[derive(Error, Debug)]
@@ -83,6 +83,17 @@ pub trait ChunkProvider: Send + Sync {
         hash: &ReferenceHash,
         hint: Option<ChunkLocationHint>,
     ) -> Result<QueryResult, ChunkStorageError>;
+
+    /// Retrieve the raw ciphertext identified by `hash`, if this provider
+    /// holds ciphertext (e.g. `EncStorage`).
+    ///
+    /// Returns `Ok(None)` if the provider only holds plaintext.
+    async fn get_ciphertext(
+        &self,
+        _hash: &ReferenceHash,
+    ) -> Result<Option<Vec<u8>>, ChunkStorageError> {
+        Ok(None)
+    }
 }
 
 /// Write-side port for chunk storage.
@@ -102,6 +113,16 @@ pub trait ChunkSink: Send + Sync {
     /// Implementations must verify the hash before storing and return
     /// [`ChunkStorageError::HashMismatch`] on failure.
     async fn put(&self, hash: &ReferenceHash, data: Vec<u8>) -> Result<(), ChunkStorageError>;
+
+    /// Persist pre-encrypted `data` under `hash`.
+    ///
+    /// Implementations MUST still verify the hash (by decrypting) before storing.
+    async fn put_raw(&self, _hash: &ReferenceHash, _data: EncryptedData) -> Result<(), ChunkStorageError> {
+        Err(ChunkStorageError::InternalError(Box::new(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "put_raw not supported by this sink",
+        ))))
+    }
 
     /// Return `true` if a chunk for `hash` is already present and valid.
     async fn has(&self, hash: &ReferenceHash) -> Result<bool, ChunkStorageError>;

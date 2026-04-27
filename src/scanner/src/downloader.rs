@@ -399,7 +399,7 @@ impl DownloaderState {
 
         // — Persist to EncStorage; evict from in-flight RAM budget on success ——
         if let Some(enc) = &self.enc_storage {
-            match enc.put(&chunk_md_refh, plaintext).await {
+            match enc.put_raw(&chunk_md_refh, encrypted_data).await {
                 Ok(()) => { self.memory_storage.evict(&chunk_md_refh); }
                 Err(e) => {
                     warn!(
