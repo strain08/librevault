@@ -897,7 +897,16 @@ async fn apply_remote_meta(
             // local indexer hasn't snapshotted it yet on this restart).
             // Defer until the indexer emits SnapshotCreated so detect() can
             // correctly classify as Conflict rather than NewPath.
-            if has_pending_local_edit(state, &remote_meta.path).await {
+            //
+            // Skip for directories: their on-disk mtime diverges naturally
+            // because the assembler creates them as a side effect of writing
+            // child files.  Treating that as a pending user edit produces false
+            // conflicts (B independently indexes the dir and announces a new
+            // HaveMeta with B's creation mtime, which then syncs back to A as
+            // a spurious conflict copy).
+            if remote_meta.r#type != ObjectType::Directory as i32
+                && has_pending_local_edit(state, &remote_meta.path).await
+            {
                 tracing::info!(
                     "[apply_remote_meta] → NewPath deferred (local file on disk, not yet indexed) path={}",
                     hex::encode(&remote_meta.path),
@@ -916,7 +925,10 @@ async fn apply_remote_meta(
             // finished snapshotting a local edit yet.  Applying the remote now
             // would silently overwrite uncommitted local work.  Defer until the
             // indexer emits SnapshotCreated for this path.
-            if has_pending_local_edit(state, &remote_meta.path).await {
+            // Directories are excluded for the same reason as in the NewPath arm.
+            if remote_meta.r#type != ObjectType::Directory as i32
+                && has_pending_local_edit(state, &remote_meta.path).await
+            {
                 tracing::info!(
                     "[apply_remote_meta] → NoConflict deferred (disk ahead of path_index) path={}",
                     hex::encode(&remote_meta.path),
