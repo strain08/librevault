@@ -2,5 +2,6 @@
 
 pub mod prelude;
 
+pub mod bucket_state;
 pub mod materialized;
 pub mod path_index;

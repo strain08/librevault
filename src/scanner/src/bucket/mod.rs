@@ -12,7 +12,7 @@
 //!
 //! Each bucket opens its own isolated stores inside `<root>/.librevault/`:
 //! - `index.rdb/` — RocksDB (snapshots, objects, datastreams)
-//! - `state.db3` — SQLite (materialized chunk locations + path mtime index)
+//! - `state.db3` — SQLite (materialized chunk locations, path mtime index, bucket state)
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -53,6 +53,7 @@ use crate::indexer::bucket::{spawn_bucket_indexer, BucketIndexerHandle};
 use crate::indexer::pool::IndexerPool;
 use crate::indexer::{IndexingEvent, IndexingTask, IndexingTaskKind, Policy};
 use crate::object_storage::ObjectMetadataStorage;
+use crate::bucket_state_store::BucketStateStore;
 use crate::path_index::PathIndex;
 use crate::rdb::RocksDBObjectCRUD;
 use crate::snapshot_storage::SnapshotStorage;
@@ -98,6 +99,27 @@ pub enum BucketCmd {
     AssembleNow { meta: ObjectMetadata },
 }
 
+/// A remote `ApplyRemoteMeta` that was deferred because a local edit is in
+/// flight but not yet snapshotted.  Re-queued when `SnapshotCreated` fires
+/// for the same path.
+struct DeferredMeta {
+    meta: ObjectMetadata,
+    all_peers_lwt_capable: bool,
+    remote_device_name: String,
+    remote_short_peer_id: String,
+}
+
+/// Outcome returned by [`apply_remote_meta`].
+enum ApplyOutcome {
+    /// Nothing notable happened.
+    Nothing,
+    /// A remote deletion was assembled — caller must suppress the watcher echo.
+    DeletionApplied(ObjectMetadata),
+    /// A pending local edit was detected; the caller should defer and retry
+    /// once the indexer emits `SnapshotCreated` for this path.
+    Deferred,
+}
+
 /// Public handle to a running bucket task.
 pub struct BucketHandle {
     pub cmd_tx: mpsc::Sender<BucketCmd>,
@@ -137,6 +159,7 @@ struct BucketState {
     objstore: Arc<ObjectMetadataStorage>,
     ms: Arc<MaterializedFolder>,
     path_index: Arc<PathIndex>,
+    bucket_state_store: Arc<BucketStateStore>,
     ignorer: ignore::Ignorer,
     indexer: BucketIndexerHandle,
     assembler: Arc<Assembler>,
@@ -158,6 +181,10 @@ struct BucketState {
     /// serve MetaRequest replies via the shared Arc passed to the P2P layer.
     meta_store: Option<Arc<SignedMetaStorage>>,
     enc_storage: Option<Arc<EncStorage>>,
+    /// Command sender for this bucket — used to re-queue deferred remote metas.
+    cmd_tx: mpsc::Sender<BucketCmd>,
+    /// Remote metas deferred because a local edit was in-flight at detection time.
+    deferred_remote_metas: Vec<DeferredMeta>,
     /// PointerPath bytes of paths whose next watcher `Deleted` event should be
     /// suppressed because the deletion was performed by remote assembly, not by
     /// the local user.  Prevents B from creating a local deletion snapshot with
@@ -217,6 +244,8 @@ pub async fn spawn_bucket(
         objstore.clone(),
     ));
     let path_index = Arc::new(PathIndex::new(rdb.clone()));
+    let bucket_state_store = Arc::new(BucketStateStore::new(rdb.clone()));
+    let persisted_last_snapshot_ref = bucket_state_store.get_last_snapshot_ref().await;
     let ignorer = ignore::Ignorer::new(&root);
 
     let enc_key: [u8; 32] = secret
@@ -320,6 +349,7 @@ pub async fn spawn_bucket(
         objstore,
         ms,
         path_index,
+        bucket_state_store,
         ignorer,
         indexer,
         assembler,
@@ -327,13 +357,15 @@ pub async fn spawn_bucket(
         root: root.clone(),
         _watcher: watcher,
         watcher_rx,
-        last_snapshot_ref: None,
+        last_snapshot_ref: persisted_last_snapshot_ref,
         downloader,
         secret,
         folder_id,
         p2p_cmd_tx,
         meta_store,
         enc_storage,
+        cmd_tx: cmd_tx.clone(),
+        deferred_remote_metas: Vec::new(),
         suppressed_deletions: HashSet::new(),
     };
 
@@ -389,19 +421,28 @@ async fn run_bucket(
                         remote_device_name,
                         remote_short_peer_id,
                     } => {
-                        let suppressed = apply_remote_meta(
+                        let outcome = apply_remote_meta(
                             &state,
-                            meta,
+                            meta.clone(),
                             all_peers_lwt_capable,
                             &remote_device_name,
                             &remote_short_peer_id,
                         ).await;
-                        // Suppress the echo: if apply_remote_meta assembled a deletion,
-                        // the file watcher will fire a Deleted event for the removed path.
-                        // We mark the path so process_ready_change skips it — preventing
-                        // B from creating a local deletion snapshot with a timestamp newer
-                        // than A's, which would cause a false conflict on resurrection.
-                        if let Some(del_meta) = suppressed {
+                        match outcome {
+                            ApplyOutcome::Deferred => {
+                                tracing::info!(
+                                    "[bucket] ApplyRemoteMeta deferred (pending local edit) path={}",
+                                    hex::encode(&meta.path),
+                                );
+                                state.deferred_remote_metas.push(DeferredMeta {
+                                    meta,
+                                    all_peers_lwt_capable,
+                                    remote_device_name,
+                                    remote_short_peer_id,
+                                });
+                            }
+                            ApplyOutcome::Nothing => {}
+                            ApplyOutcome::DeletionApplied(del_meta) => {
                             let path_bytes = del_meta.path.clone();
                             let del_mtime = del_meta.filetimes.as_ref().map(|ft| ft.mtime).unwrap_or(0);
                             state.suppressed_deletions.insert(path_bytes.clone());
@@ -424,6 +465,7 @@ async fn run_bucket(
                                 hex::encode(&snap_ref.multihash[..4]),
                             );
                             state.last_snapshot_ref = Some(snap_ref);
+                            state.bucket_state_store.set_last_snapshot_ref(state.last_snapshot_ref.as_ref()).await;
 
                             // GC: prune orphaned EncStorage chunks from the deleted file.
                             if let Some(enc) = &state.enc_storage {
@@ -444,6 +486,7 @@ async fn run_bucket(
                                 pending.remove(&abs);
                             }
                         }
+                        } // match outcome
                     }
                     BucketCmd::AssembleNow { meta } => {
                         if let Err(e) = state.assembler.assemble(&meta).await {
@@ -550,6 +593,33 @@ async fn run_bucket(
                             hex::encode(&new_ref.multihash[..4]),
                         );
                         state.last_snapshot_ref = Some(new_ref);
+                        state.bucket_state_store.set_last_snapshot_ref(state.last_snapshot_ref.as_ref()).await;
+
+                        // Re-queue any remote metas that were deferred because a local
+                        // edit was in-flight for the same path.  Now that the indexer has
+                        // emitted SnapshotCreated, path_index is up-to-date and detect()
+                        // will correctly classify them as Conflict rather than NoConflict.
+                        if !state.deferred_remote_metas.is_empty() {
+                            let indexed_paths: HashSet<Vec<u8>> =
+                                objects.iter().map(|o| o.path.clone()).collect();
+                            let all_deferred: Vec<DeferredMeta> =
+                                state.deferred_remote_metas.drain(..).collect();
+                            let (to_requeue, to_keep): (Vec<DeferredMeta>, Vec<DeferredMeta>) =
+                                all_deferred.into_iter().partition(|d| indexed_paths.contains(&d.meta.path));
+                            state.deferred_remote_metas = to_keep;
+                            for d in to_requeue {
+                                info!(
+                                    "[bucket] re-queuing deferred ApplyRemoteMeta for path={}",
+                                    hex::encode(&d.meta.path),
+                                );
+                                let _ = state.cmd_tx.try_send(BucketCmd::ApplyRemoteMeta {
+                                    meta: d.meta,
+                                    all_peers_lwt_capable: d.all_peers_lwt_capable,
+                                    remote_device_name: d.remote_device_name,
+                                    remote_short_peer_id: d.remote_short_peer_id,
+                                });
+                            }
+                        }
                     }
                 }
             }
@@ -789,18 +859,19 @@ async fn request_or_assemble(state: &BucketState, meta: ObjectMetadata) {
 ///
 /// Identical / LocalAhead → skip.  NewPath / NoConflict → assemble directly.
 /// Conflict → resolve (LWT or hash-order), write winner, write conflict copy
-/// of the local version when remote wins (Phase 2.7 needed for the reverse).
+/// of the local version when remote wins.
 ///
-/// Returns `Some(del_meta)` when a remote *deletion* was assembled so the
-/// caller can suppress the resulting watcher echo and record the deletion in
-/// the local snapshot chain.
+/// Returns [`ApplyOutcome::Deferred`] when the disk mtime is ahead of the
+/// path index, indicating a local edit is in-flight but not yet snapshotted —
+/// the caller must defer and retry after the next `SnapshotCreated` for this
+/// path.
 async fn apply_remote_meta(
     state: &BucketState,
     remote_meta: ObjectMetadata,
     all_peers_lwt_capable: bool,
     remote_device_name: &str,
     remote_short_peer_id: &str,
-) -> Option<ObjectMetadata> {
+) -> ApplyOutcome {
     use librevault_core::proto::object_metadata::ObjectType;
     let remote_mtime = remote_meta.filetimes.as_ref().map(|ft| ft.mtime).unwrap_or(0);
     tracing::info!(
@@ -820,12 +891,31 @@ async fn apply_remote_meta(
                 hex::encode(&remote_meta.path),
             );
         }
-        ConflictOutcome::NewPath | ConflictOutcome::NoConflict => {
-            tracing::info!("[apply_remote_meta] → NewPath/NoConflict, assembling");
+        ConflictOutcome::NewPath => {
+            tracing::info!("[apply_remote_meta] → NewPath, assembling");
             let is_deletion = remote_meta.r#type == ObjectType::Deleted as i32;
             request_or_assemble(state, remote_meta.clone()).await;
             if is_deletion {
-                return Some(remote_meta);
+                return ApplyOutcome::DeletionApplied(remote_meta);
+            }
+        }
+        ConflictOutcome::NoConflict => {
+            // Guard: if disk mtime > path_index mtime the local indexer hasn't
+            // finished snapshotting a local edit yet.  Applying the remote now
+            // would silently overwrite uncommitted local work.  Defer until the
+            // indexer emits SnapshotCreated for this path.
+            if has_pending_local_edit(state, &remote_meta.path).await {
+                tracing::info!(
+                    "[apply_remote_meta] → NoConflict deferred (disk ahead of path_index) path={}",
+                    hex::encode(&remote_meta.path),
+                );
+                return ApplyOutcome::Deferred;
+            }
+            tracing::info!("[apply_remote_meta] → NoConflict, assembling");
+            let is_deletion = remote_meta.r#type == ObjectType::Deleted as i32;
+            request_or_assemble(state, remote_meta.clone()).await;
+            if is_deletion {
+                return ApplyOutcome::DeletionApplied(remote_meta);
             }
         }
         ConflictOutcome::Conflict { local_meta, remote_meta: remote } => {
@@ -855,7 +945,7 @@ async fn apply_remote_meta(
                 Ok(p) => p,
                 Err(_) => {
                     tracing::warn!("apply_remote_meta: invalid path bytes in winner");
-                    return None;
+                    return ApplyOutcome::Nothing;
                 }
             };
 
@@ -877,7 +967,7 @@ async fn apply_remote_meta(
                 let winner = resolution.winner;
                 request_or_assemble(state, winner.clone()).await;
                 if is_deletion {
-                    return Some(winner);
+                    return ApplyOutcome::DeletionApplied(winner);
                 }
             } else {
                 // Local version wins. Remote is the loser.
@@ -900,7 +990,31 @@ async fn apply_remote_meta(
             }
         }
     }
-    None
+    ApplyOutcome::Nothing
+}
+
+/// Return `true` when the file's disk mtime is strictly greater than what the
+/// path index recorded after the last successful snapshot.  This indicates the
+/// local indexer has accepted a watcher event for this path but has not yet
+/// emitted `SnapshotCreated` — i.e. a local edit is in-flight.
+async fn has_pending_local_edit(state: &BucketState, path_bytes: &[u8]) -> bool {
+    let stored_mtime = match state.path_index.get_mtime(path_bytes).await {
+        Some(m) => m,
+        None => return false, // path never indexed locally — treat as NewPath, not pending edit
+    };
+    let abs_path = match PointerPath::from(path_bytes.to_vec()).as_path(Some(&state.root)) {
+        Ok(p) => p,
+        Err(_) => return false,
+    };
+    let disk_mtime = match fs::metadata(&abs_path)
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
+    {
+        Some(d) => d.as_nanos() as i64,
+        None => return false,
+    };
+    disk_mtime > stored_mtime
 }
 
 /// Return a human-readable local device name for conflict-copy filenames.

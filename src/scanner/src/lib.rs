@@ -4,6 +4,7 @@
 //! entry point; `scanner/tests/` uses this crate directly for integration tests.
 
 pub mod archive;
+pub mod bucket_state_store;
 pub mod assembler;
 pub mod bucket;
 pub mod downloader;
