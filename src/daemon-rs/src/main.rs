@@ -43,13 +43,13 @@ use scanner::p2p::{self, FolderConfig};
 mod settings;
 use settings::{BucketEntry, ConfigManager};
 
-const BANNER: &str = r#"
-   __    __ _                                _ __
-  / /   /_/ /_  ____ _____ _  __ ___  __  __/ / /_
- / /   __/ /_ \/ ___/ ___/ / / / __ \/ / / / / __/
-/ /___/ / /_/ / /  / ___/\ \/ / /_/ / /_/ / / /___
-\____/_/\____/_/  /____/  \__/_/ /_/\____/_/\____/
-"#;
+// const BANNER: &str = r#"
+//    __    __ _                                _ __
+//   / /   /_/ /_  ____ _____ _  __ ___  __  __/ / /_
+//  / /   __/ /_ \/ ___/ ___/ / / / __ \/ / / / / __/
+// / /___/ / /_/ / /  / ___/\ \/ / /_/ / /_/ / / /___
+// \____/_/\____/_/  /____/  \__/_/ /_/\____/_/\____/
+// "#;
 
 #[derive(Debug, Parser)]
 #[command(name = "librevault", about = "Librevault peer-to-peer file sync daemon")]
@@ -135,7 +135,8 @@ async fn main() {
             .init();
     }
 
-    print!("{BANNER}");
+    //print!("{BANNER}");
+    print!("LIBREVAULT RS DAEMON");
 
     let project_dirs = ProjectDirs::from("com", "Librevault", "Librevault Client").unwrap();
     let default_config_file = project_dirs.config_dir().join("config.toml");

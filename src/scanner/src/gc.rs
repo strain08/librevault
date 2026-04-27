@@ -27,11 +27,17 @@ pub async fn collect_enc_chunks(
     let mut live: HashSet<Vec<u8>> = HashSet::new();
 
     if let Some(head_ref) = head {
-        let mut visited: HashSet<Vec<u8>> = HashSet::new();
+        let mut visited_snaps: HashSet<Vec<u8>> = HashSet::new();
+        // Tracks which paths have been resolved to their newest version.
+        // BFS processes newer snapshots before older parents, so the first
+        // time we see a path_id it is always the latest version of that path.
+        // If the latest version is Deleted/Empty, we skip it here and also
+        // skip its StreamRef in any older parent snapshot — those chunks are dead.
+        let mut seen_paths: HashSet<Vec<u8>> = HashSet::new();
         let mut queue = vec![head_ref.clone()];
 
         while let Some(snap_ref) = queue.pop() {
-            if !visited.insert(snap_ref.multihash.clone()) {
+            if !visited_snaps.insert(snap_ref.multihash.clone()) {
                 continue;
             }
             let snap = match snapstore.get_entity(&snap_ref) {
@@ -46,6 +52,12 @@ pub async fn collect_enc_chunks(
                     Some(o) => o,
                     None => continue,
                 };
+                // Skip older versions of paths already resolved by a newer snapshot.
+                if !seen_paths.insert(obj.path.clone()) {
+                    continue;
+                }
+                // Only the newest (first-seen) version contributes chunks.
+                // Deleted/Empty/InlineData objects have no StreamRef → no chunks added.
                 if let Some(Content::StreamRef(stream_ref)) = &obj.content {
                     let ds: Option<DataStream> = dss.get_entity(stream_ref);
                     if let Some(ds) = ds {
