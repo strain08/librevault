@@ -279,7 +279,7 @@ async fn build_block_reply(
 pub(crate) fn on_meta_request(
     swarm: &mut libp2p::Swarm<NodeBehaviour>,
     state: &SwarmState,
-    peer: PeerId,
+    _peer: PeerId,
     folder_id: &[u8],
     meta_req: MetaRequest,
     channel: request_response::ResponseChannel<SyncResponse>,
