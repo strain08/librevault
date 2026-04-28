@@ -106,6 +106,9 @@ pub(crate) async fn run_bucket(
     mut ctx: BucketContext,
     mut state: BucketState,
 ) {
+    let span = tracing::info_span!("bucket", root = %ctx.root.display());
+    let _guard = span.enter();
+
     let mut debounce_tick = tokio::time::interval(Duration::from_millis(TICK_MS));
     debounce_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 

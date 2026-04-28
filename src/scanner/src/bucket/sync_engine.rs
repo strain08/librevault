@@ -20,7 +20,7 @@ use crate::p2p::P2PCmd;
 use crate::rdb::RocksDBObjectCRUD;
 use crate::signed_meta_storage::{path_id_of, revision_of};
 
-use super::{BucketCmd, BucketContext, BucketState, DEBOUNCE_MS, DeferredMeta, ignore};
+use super::{BucketCmd, BucketContext, BucketState, DEBOUNCE_MS, DeferredMeta};
 
 // ── Public outcome type ────────────────────────────────────────────────────────
 
@@ -40,13 +40,13 @@ pub(super) async fn on_cmd(cmd: BucketCmd, ctx: &BucketContext, state: &mut Buck
             let paths = ctx.ms.list_dirty_paths();
             info!(
                 paths = paths.len(),
-                last_snapshot_ref = %state.last_snapshot_ref.as_ref()
+                last_snapshot_ref = %state.snapshot_ref()
                     .map(|r| hex::encode(&r.multihash[..4]))
                     .unwrap_or_else(|| "None".into()),
                 "ReindexAll",
             );
             for path in paths {
-                if state.ignorer.is_ignored(&path, path.is_dir()) {
+                if state.is_ignored(&path, path.is_dir()) {
                     continue;
                 }
                 let _ = ctx
@@ -84,7 +84,7 @@ pub(super) async fn on_cmd(cmd: BucketCmd, ctx: &BucketContext, state: &mut Buck
                         path = %hex::encode(&meta.path),
                         "ApplyRemoteMeta deferred (pending local edit)",
                     );
-                    state.deferred_remote_metas.push(DeferredMeta {
+                    state.defer_meta(DeferredMeta {
                         meta,
                         all_peers_lwt_capable,
                         remote_device_name,
@@ -107,7 +107,7 @@ pub(super) async fn on_cmd(cmd: BucketCmd, ctx: &BucketContext, state: &mut Buck
         BucketCmd::DumpState => {
             tracing::info!(
                 root = %ctx.root.display(),
-                last_snapshot_ref = ?state.last_snapshot_ref.as_ref().map(|r| hex::encode(&r.multihash[..4])),
+                last_snapshot_ref = ?state.snapshot_ref().map(|r| hex::encode(&r.multihash[..4])),
                 deferred_count = state.deferred_remote_metas.len(),
                 suppressed_deletions = state.suppressed_deletions.len(),
                 "state dump",
@@ -131,6 +131,7 @@ pub(super) async fn on_event(event: IndexingEvent, ctx: &BucketContext, state: &
                 snap_ref = ?new_ref,
                 "event: SnapshotCreated",
             );
+
 
             ctx.snapstore.put_entity(&snapshot);
             for object in &objects {
@@ -200,14 +201,13 @@ pub(super) async fn on_event(event: IndexingEvent, ctx: &BucketContext, state: &
                 }
             }
 
-            info!(snap_ref = %hex::encode(&new_ref.multihash[..4]), "last_snapshot_ref updated");
-            state.last_snapshot_ref = Some(new_ref);
+            state.set_snapshot_ref(new_ref);
             ctx.bucket_state_store
-                .set_last_snapshot_ref(state.last_snapshot_ref.as_ref())
+                .set_last_snapshot_ref(state.snapshot_ref())
                 .await;
 
             // Re-queue any remote metas deferred while a local edit was in-flight.
-            if !state.deferred_remote_metas.is_empty() {
+            if state.has_deferred_metas() {
                 let indexed_paths: HashSet<Vec<u8>> =
                     objects.iter().map(|o| o.path.clone()).collect();
                 for d in state.take_deferred_for(&indexed_paths) {
@@ -228,13 +228,11 @@ pub(super) fn on_watcher(change: WatcherChange, ctx: &BucketContext, state: &mut
     if let Ok(rel) = change.path.strip_prefix(&ctx.root) {
         if rel == Path::new(".librevaultignore") {
             info!(root = %ctx.root.display(), "reloading .librevaultignore");
-            state.ignorer = ignore::Ignorer::new(&ctx.root);
+            state.reload_ignorer(&ctx.root);
         }
     }
     tracing::debug!(kind = ?change.kind, path = ?change.path, is_dir = change.is_dir, "watcher event");
-    state
-        .pending
-        .insert(change.path, (Instant::now(), change.kind, change.is_dir));
+    state.record_pending(change.path, change.kind, change.is_dir);
 }
 
 pub(super) async fn on_tick(ctx: &BucketContext, state: &mut BucketState) {
@@ -247,7 +245,7 @@ pub(super) async fn on_tick(ctx: &BucketContext, state: &mut BucketState) {
         .map(|(p, (_, k, d))| (p.clone(), *k, *d))
         .collect();
     for (path, kind, is_dir) in ready {
-        state.pending.remove(&path);
+        state.clear_pending(&path);
         tracing::debug!(kind = ?kind, path = ?path, is_dir, "debounce ready");
         process_ready_change(&path, kind, is_dir, ctx, state).await;
     }
@@ -264,21 +262,22 @@ async fn on_deletion_applied(
 ) {
     let path_bytes = del_meta.path.clone();
     let del_mtime = del_meta.filetimes.as_ref().map(|ft| ft.mtime).unwrap_or(0);
-    state.suppressed_deletions.insert(path_bytes.clone());
+
+    // ── All I/O first ─────────────────────────────────────────────────────────
     ctx.path_index.upsert(&path_bytes, del_mtime).await;
 
     let obj_ref = ctx.objstore.put_entity(&del_meta);
     let del_snap = Snapshot {
-        parents: state.last_snapshot_ref.iter().cloned().collect(),
+        parents: state.snapshot_ref().cloned().into_iter().collect(),
         r#type: SnapshotType::Delta as i32,
         object_md: vec![obj_ref],
         datastream: vec![],
     };
     let snap_ref = ctx.snapstore.put_entity(&del_snap);
     info!(snap_ref = %hex::encode(&snap_ref.multihash[..4]), "recorded remote deletion in snapshot chain");
-    state.last_snapshot_ref = Some(snap_ref);
+
     ctx.bucket_state_store
-        .set_last_snapshot_ref(state.last_snapshot_ref.as_ref())
+        .set_last_snapshot_ref(Some(&snap_ref))
         .await;
 
     if let Some(enc) = &ctx.enc_storage {
@@ -287,7 +286,7 @@ async fn on_deletion_applied(
             &ctx.objstore,
             &ctx.dss,
             enc,
-            state.last_snapshot_ref.as_ref(),
+            Some(&snap_ref),
         )
         .await;
         if deleted > 0 {
@@ -295,9 +294,10 @@ async fn on_deletion_applied(
         }
     }
 
-    if let Ok(abs) = PointerPath::from(path_bytes).as_path(Some(&ctx.root)) {
-        state.pending.remove(&abs);
-    }
+    let abs_path = PointerPath::from(path_bytes.clone()).as_path(Some(&ctx.root)).ok();
+
+    // ── Atomic state transition ────────────────────────────────────────────────
+    state.record_deletion(path_bytes, snap_ref, abs_path);
 }
 
 // ── Watcher logic ──────────────────────────────────────────────────────────────
@@ -309,12 +309,12 @@ async fn process_ready_change(
     ctx: &BucketContext,
     state: &mut BucketState,
 ) {
-    if state.ignorer.is_ignored(path, is_dir) {
+    if state.is_ignored(path, is_dir) {
         tracing::debug!(path = ?path, "ignoring change");
         return;
     }
 
-    let policy = match &state.last_snapshot_ref {
+    let policy = match state.snapshot_ref() {
         Some(r) => Policy::SnapshotParent(r.clone()),
         None => Policy::Orphan,
     };
@@ -382,7 +382,7 @@ async fn process_ready_change(
             };
             let path_bytes = pp.into_vec();
 
-            if state.suppressed_deletions.remove(&path_bytes) {
+            if state.consume_suppression(&path_bytes) {
                 tracing::debug!(path = ?path, "suppressed deletion echo");
                 return;
             }
@@ -502,7 +502,7 @@ pub(super) async fn apply_remote_meta(
     tracing::info!(
         path = %hex::encode(&remote_meta.path),
         remote_mtime,
-        local_head = %state.last_snapshot_ref.as_ref()
+        local_head = %state.snapshot_ref()
             .map(|r| hex::encode(&r.multihash[..4]))
             .unwrap_or_else(|| "None".into()),
         lwt_capable = all_peers_lwt_capable,
@@ -510,7 +510,7 @@ pub(super) async fn apply_remote_meta(
     );
     let outcome = ctx
         .detector
-        .detect(state.last_snapshot_ref.as_ref(), &remote_meta);
+        .detect(state.snapshot_ref(), &remote_meta);
 
     match outcome {
         ConflictOutcome::Identical => {
