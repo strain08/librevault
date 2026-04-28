@@ -1,5 +1,5 @@
-use std::path::{Path, PathBuf};
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
+use std::path::{Path, PathBuf};
 use tracing::warn;
 
 /// Handles both hardcoded and user-defined ignore patterns for a bucket.
@@ -39,7 +39,7 @@ impl Ignorer {
             if rel.starts_with(".librevault") {
                 return true;
             }
-            
+
             // 2. .librevaultignore patterns
             return self.gitignore.matched(rel, is_dir).is_ignore();
         }
@@ -57,13 +57,13 @@ mod tests {
     fn test_hardcoded_ignore() {
         let tmp = TempDir::new().unwrap();
         let ignorer = Ignorer::new(tmp.path());
-        
+
         let meta_dir = tmp.path().join(".librevault");
         let meta_file = meta_dir.join("index.rdb");
-        
+
         assert!(ignorer.is_ignored(&meta_dir, true));
         assert!(ignorer.is_ignored(&meta_file, false));
-        
+
         let normal_file = tmp.path().join("normal.txt");
         assert!(!ignorer.is_ignored(&normal_file, false));
     }
@@ -73,13 +73,13 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let ignore_path = tmp.path().join(".librevaultignore");
         fs::write(ignore_path, "ignored.txt\ntemp_*/\n*.log").unwrap();
-        
+
         let ignorer = Ignorer::new(tmp.path());
-        
+
         assert!(ignorer.is_ignored(&tmp.path().join("ignored.txt"), false));
         assert!(ignorer.is_ignored(&tmp.path().join("temp_dir"), true));
         assert!(ignorer.is_ignored(&tmp.path().join("error.log"), false));
-        
+
         assert!(!ignorer.is_ignored(&tmp.path().join("normal.txt"), false));
         assert!(!ignorer.is_ignored(&tmp.path().join("temp_file"), false));
     }
