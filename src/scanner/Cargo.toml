@@ -6,6 +6,7 @@ edition = "2024"
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
 [dependencies]
+anyhow = "1"
 walkdir = "2.3.2"
 filetime = "0.2"
 rocksdb = "0.20.1"

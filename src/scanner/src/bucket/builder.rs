@@ -3,6 +3,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use anyhow::{Context, Result};
 use librevault_core::secret::Secret;
 use migration::{Migrator, MigratorTrait};
 use rocksdb::{DB, DBCompressionType, Options};
@@ -46,17 +47,17 @@ pub async fn spawn_bucket(
     config: BucketConfig,
     p2p_cmd_tx: Option<mpsc::Sender<P2PCmd>>,
     secret: Option<Secret>,
-) -> BucketHandle {
+) -> Result<BucketHandle> {
     let pool = Arc::new(IndexerPool::new(config.indexer_preset));
 
     let meta_dir = root.join(".librevault");
-    fs::create_dir_all(&meta_dir).unwrap();
+    fs::create_dir_all(&meta_dir).context("failed to create .librevault directory")?;
 
     let db = {
         let mut opts = Options::default();
         opts.set_compression_type(DBCompressionType::Zstd);
         opts.create_if_missing(true);
-        Arc::new(DB::open(&opts, meta_dir.join("index.rdb")).unwrap())
+        Arc::new(DB::open(&opts, meta_dir.join("index.rdb")).context("failed to open RocksDB index")?)
     };
 
     let rdb = {
@@ -65,11 +66,14 @@ pub async fn spawn_bucket(
             .append(true)
             .create(true)
             .open(&sqlite_path);
-        let url = format!("sqlite:{}", sqlite_path.to_str().unwrap());
+        let url = format!(
+            "sqlite:{}",
+            sqlite_path.to_str().context("SQLite path contains non-UTF-8 characters")?
+        );
         let mut conn_opts = ConnectOptions::new(url);
         conn_opts.sqlx_logging(false);
-        let db = Database::connect(conn_opts).await.unwrap();
-        Migrator::up(&db, None).await.unwrap();
+        let db = Database::connect(conn_opts).await.context("failed to connect to SQLite")?;
+        Migrator::up(&db, None).await.context("failed to run database migrations")?;
         Arc::new(db)
     };
 
@@ -138,8 +142,8 @@ pub async fn spawn_bucket(
         .as_ref()
         .map(|_| Arc::new(SignedMetaStorage::new(db.clone())));
 
-    let downloader = match (p2p_cmd_tx.as_ref(), secret.as_ref(), folder_id.as_ref()) {
-        (Some(p2p_tx), Some(sec), Some(fid)) => {
+    let downloader = match (p2p_cmd_tx.as_ref(), secret.as_ref(), folder_id.as_ref(), enc_storage.as_ref()) {
+        (Some(p2p_tx), Some(sec), Some(fid), Some(enc)) => {
             let mut secrets = HashMap::new();
             secrets.insert(fid.clone(), sec.clone());
             let dl = spawn_downloader(
@@ -157,7 +161,7 @@ pub async fn spawn_bucket(
             });
 
             let uploader_store = Arc::new(ChainStorage::new(vec![
-                enc_storage.clone().unwrap() as Arc<dyn ChunkProvider>,
+                Arc::clone(enc) as Arc<dyn ChunkProvider>,
                 Arc::new(OpenStorage::new(ms.clone(), dss.clone())),
             ]));
             let _ = p2p_tx.try_send(P2PCmd::RegisterUploader {
@@ -215,5 +219,5 @@ pub async fn spawn_bucket(
 
     let handle = BucketHandle { cmd_tx };
     handle.reindex_all().await;
-    handle
+    Ok(handle)
 }

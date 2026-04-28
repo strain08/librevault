@@ -387,11 +387,10 @@ async fn process_ready_change(
                 return;
             }
 
-            let last_revision = ctx.path_index.get_mtime(&path_bytes).await;
-            if last_revision.is_none() {
+            let Some(last_revision) = ctx.path_index.get_mtime(&path_bytes).await else {
                 tracing::debug!(path = ?path, "deleted but not known, skipping");
                 return;
-            }
+            };
 
             tracing::debug!(path = ?path, "submitting deletion for indexing");
             let _ = ctx
@@ -402,7 +401,7 @@ async fn process_ready_change(
                     policy,
                     root: ctx.root.clone(),
                     path: path.to_path_buf(),
-                    min_revision: last_revision.unwrap() + 1,
+                    min_revision: last_revision + 1,
                 })
                 .await;
         }

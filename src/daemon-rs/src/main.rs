@@ -220,7 +220,7 @@ async fn main() {
                     BucketConfig::default(),
                     Some(p2p_cmd_tx.clone()),
                     secret,
-                ).await;
+                ).await.expect("failed to spawn bucket");
                 buckets.push(handle);
             }
             let _p2p = p2p;
@@ -239,7 +239,7 @@ async fn main() {
                 BucketConfig::default(),
                 None,
                 None,
-            ).await;
+            ).await.expect("failed to spawn bucket");
             bucket.reindex_all().await;
             sleep(Duration::from_secs(60 * 10)).await;
         }

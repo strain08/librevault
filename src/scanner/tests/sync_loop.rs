@@ -158,14 +158,14 @@ async fn two_node_full_sync() {
         cfg_a,
         Some(node_a.cmd_tx()),
         Some(secret.clone()),
-    ).await;
+    ).await.unwrap();
 
     let _bucket_b = spawn_bucket(
         dir_b.path().to_path_buf(),
         cfg_b,
         Some(node_b.cmd_tx()),
         Some(secret.clone()),
-    ).await;
+    ).await.unwrap();
 
     // Connect the two nodes.
     let addr_a = wait_for_addr(&node_a).await;
@@ -254,14 +254,14 @@ async fn conflict_copy_created_on_concurrent_edit() {
         cfg.clone(),
         Some(node_a.cmd_tx()),
         Some(secret.clone()),
-    ).await;
+    ).await.unwrap();
 
     let _bucket_b = spawn_bucket(
         dir_b.path().to_path_buf(),
         cfg,
         Some(node_b.cmd_tx()),
         Some(secret.clone()),
-    ).await;
+    ).await.unwrap();
 
     // Index both sides BEFORE connecting so gossipsub doesn't cause cross-contamination.
     bucket_a.reindex_all().await;
