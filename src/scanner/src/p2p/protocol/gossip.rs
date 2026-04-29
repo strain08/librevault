@@ -205,6 +205,37 @@ pub(crate) fn announce_all_known_meta(
     }
 }
 
+/// Send HaveMeta directly to `peer` via the sync request_response protocol,
+/// bypassing gossipsub. Called post-handshake so the peer learns our revisions
+/// even if the gossipsub mesh has not formed yet.
+pub(crate) fn send_direct_have_meta_to_peer(
+    swarm: &mut libp2p::Swarm<NodeBehaviour>,
+    state: &SwarmState,
+    folder_id: &[u8],
+    peer: &PeerId,
+) {
+    let meta_store = match state.folders.get(folder_id).and_then(|f| f.meta_store.as_ref()) {
+        Some(s) => s.clone(),
+        None => return,
+    };
+    for path_revision in meta_store.get_all_revisions() {
+        info!(
+            "[p2p] Direct HaveMeta → {peer} for folder {} path_id={} revision={}",
+            hex::encode(folder_id),
+            hex::encode(&path_revision.path_id),
+            path_revision.revision,
+        );
+        let request = SyncRequest {
+            folder_id: folder_id.to_vec(),
+            request: Some(sync_request::Request::HaveMeta(HaveMeta {
+                revision: Some(path_revision),
+                bitfield: vec![],
+            })),
+        };
+        swarm.behaviour_mut().sync.send_request(peer, request);
+    }
+}
+
 pub(crate) fn publish_have_meta(
     swarm: &mut libp2p::Swarm<NodeBehaviour>,
     state: &SwarmState,

@@ -6,7 +6,7 @@ use librevault_core::proto::FolderHandshake;
 use crate::p2p::behaviour::NodeBehaviour;
 use crate::p2p::SwarmState;
 use crate::p2p::handshake::capabilities_for;
-use super::gossip::announce_all_known_meta;
+use super::gossip::send_direct_have_meta_to_peer;
 
 // ── Handlers ──────────────────────────────────────────────────────────────────
 
@@ -136,7 +136,7 @@ fn on_handshake_request(
         request.capabilities
     );
 
-    announce_all_known_meta(swarm, state, &request.folder_id);
+    send_direct_have_meta_to_peer(swarm, state, &request.folder_id, &peer);
 }
 
 fn on_handshake_response(
@@ -179,5 +179,5 @@ fn on_handshake_response(
         response.capabilities
     );
 
-    announce_all_known_meta(swarm, state, &folder_id);
+    send_direct_have_meta_to_peer(swarm, state, &folder_id, &peer);
 }

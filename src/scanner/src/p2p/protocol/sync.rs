@@ -9,10 +9,11 @@ use hex;
 use crate::rdb::RocksDBObjectCRUD;
 
 use librevault_core::proto::{
-    SyncRequest, SyncResponse, sync_request, sync_response, MetaRequest, MetaReply, 
+    SyncRequest, SyncResponse, sync_request, sync_response, MetaRequest, MetaReply,
     BlockRequest, BlockReply, BlockReplyItem, ReferenceHash, EncryptedData, ObjectMetadata,
-    DataStream, ChunkMetadata
+    DataStream, ChunkMetadata,
 };
+use super::gossip;
 use librevault_core::encryption::EncryptedDataExt;
 use librevault_core::indexer::reference::ReferenceExt;
 use librevault_core::chunk::ChunkSink;
@@ -103,6 +104,11 @@ pub(crate) fn handle_event(
                     let ack = SyncResponse { folder_id: folder_id.clone(), response: None };
                     let _ = swarm.behaviour_mut().sync.send_response(channel, ack);
                     on_interest_signal(state, peer, &folder_id, false);
+                }
+                Some(sync_request::Request::HaveMeta(have_meta)) => {
+                    let ack = SyncResponse { folder_id: folder_id.clone(), response: None };
+                    let _ = swarm.behaviour_mut().sync.send_response(channel, ack);
+                    gossip::on_have_meta(swarm, state, &folder_id, peer, peer, have_meta);
                 }
                 None => {
                     warn!("Empty SyncRequest from {peer} for folder {}", hex::encode(&folder_id));

@@ -98,6 +98,7 @@ message SyncRequest {
     InterestedSignal    interested     = 6;
     NotInterestedSignal not_interested = 7;
     BlockReply          block_reply    = 8; // push path for batch replies
+    HaveMeta            have_meta      = 9; // unicast: sender has this revision (post-handshake catch-up)
   }
 }
 
