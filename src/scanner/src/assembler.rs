@@ -41,6 +41,7 @@ use tokio::io::AsyncWriteExt;
 use tracing::{debug, error, warn};
 
 use crate::archive::{ArchiveError, Archiver};
+use crate::chunkstorage::enc::EncStorage;
 use crate::chunkstorage::materialized::MaterializedFolder;
 use crate::chunkstorage::{ChunkProvider, ChunkStorageError};
 use crate::datastream_storage::DataStreamStorage;
@@ -85,6 +86,11 @@ pub struct Assembler {
     /// AES-256-GCM-SIV key used to decrypt inline file content.
     /// Placeholder `[0u8; 32]` until the folder `Secret` is threaded through in Phase 2.
     encryption_key: [u8; 32],
+    /// When present, assembled chunks are evicted from EncStorage after a
+    /// successful chunked assembly so OpenStorage (assembled file) takes over
+    /// serving them.  Mirrors Resilio's behaviour of not keeping a permanent
+    /// duplicate chunk cache on disk.
+    enc_storage: Option<Arc<EncStorage>>,
 }
 
 impl Assembler {
@@ -95,6 +101,7 @@ impl Assembler {
         dss: Arc<DataStreamStorage>,
         ms: Arc<MaterializedFolder>,
         encryption_key: [u8; 32],
+        enc_storage: Option<Arc<EncStorage>>,
     ) -> Self {
         Self {
             root,
@@ -103,6 +110,7 @@ impl Assembler {
             dss,
             ms,
             encryption_key,
+            enc_storage,
         }
     }
 
@@ -192,6 +200,23 @@ impl Assembler {
                 // serve these chunks from the assembled file.
                 let (_, obj_refh) = object.reference();
                 self.ms.assume_materialized(&obj_refh).await;
+
+                // Evict chunks from EncStorage now that OpenStorage can serve them
+                // from the assembled file.  Mirrors Resilio's post-assembly eviction
+                // so we don't keep a permanent ~2× disk footprint.
+                if let Some(enc) = &self.enc_storage {
+                    let ds_opt: Option<DataStream> = self.dss.get_entity(stream_ref);
+                    if let Some(ds) = ds_opt {
+                        if let Err(e) = enc.delete_batch_and_compact(&ds.chunk_md).await {
+                            warn!("EncStorage eviction failed for {abs_path:?}: {e}");
+                        } else {
+                            debug!(
+                                chunks = ds.chunk_md.len(),
+                                "evicted assembled chunks from EncStorage"
+                            );
+                        }
+                    }
+                }
             }
         }
 
@@ -519,6 +544,7 @@ mod tests {
             dss.clone(),
             ms,
             [0u8; 32],
+            None,
         );
         (asm, dss, objstore)
     }

@@ -132,6 +132,30 @@ impl EncStorage {
             .delete(self.db_key(hash))
             .map_err(|e| ChunkStorageError::InternalError(Box::new(e)))
     }
+
+    /// Delete a batch of chunks in a single [`WriteBatch`], then compact the
+    /// `enc:` key range so RocksDB reclaims SST space promptly.
+    pub async fn delete_batch_and_compact(&self, refs: &[ReferenceHash]) -> Result<(), ChunkStorageError> {
+        if refs.is_empty() {
+            return Ok(());
+        }
+        let mut batch = WriteBatch::default();
+        for r in refs {
+            batch.delete(self.db_key(r));
+        }
+        self.db.write(batch).map_err(|e| ChunkStorageError::InternalError(Box::new(e)))?;
+        trace!("EncStorage::delete_batch_and_compact evicted {} chunks", refs.len());
+
+        // Compact only the enc: key range so RocksDB reclaims SST space.
+        let db = Arc::clone(&self.db);
+        tokio::task::spawn_blocking(move || {
+            db.compact_range(Some(KEY_PREFIX.as_bytes()), Some(b"enc;"));
+        })
+        .await
+        .ok();
+
+        Ok(())
+    }
 }
 
 #[async_trait]

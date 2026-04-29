@@ -124,6 +124,7 @@ pub async fn spawn_bucket(
         dss.clone(),
         ms.clone(),
         enc_key,
+        enc_storage.clone(),
     ));
     let detector = ConflictDetector::new(snapstore.clone(), objstore.clone());
 
