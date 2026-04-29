@@ -44,6 +44,7 @@ use tokio::task::JoinHandle;
 use tracing::{debug, warn};
 
 use crate::bucket::BucketCmd;
+use crate::chunk_batch_flusher::PendingWrite;
 use crate::chunkstorage::enc::EncStorage;
 use crate::chunkstorage::memory::MemoryStorage;
 use crate::chunkstorage::ChunkSink;
@@ -102,11 +103,12 @@ pub struct DownloaderHandle {
 
 /// Spawn the Downloader task for a single folder.
 ///
-/// - `db` — the bucket's RocksDB instance (shared); used for the persisted bitfield.
+/// - `db` — the bucket's RocksDB instance (shared); used for `clear_received` on
+///   file completion.
 /// - `memory_storage` — in-flight plaintext chunk cache.
-/// - `enc_storage` — persistent encrypted chunk store; chunks are written here after
-///   receipt and then evicted from `memory_storage` to free the in-flight budget.
-///   `None` when no symmetric key is available (Verifier-only secret).
+/// - `flusher_tx` — sender to the [`ChunkBatchFlusher`] task; chunks are forwarded
+///   here after receipt for batched RocksDB persistence.  `None` when no symmetric
+///   key is available (Verifier-only secret).
 /// - `bucket_cmd_tx` — used to send `BucketCmd::AssembleNow` when a file completes.
 /// - `p2p_cmd_tx` — used to send `P2PCmd::SendBlockRequest` to the P2P swarm.
 /// - `secrets` — map of `folder_id → Secret` for decryption.
@@ -114,6 +116,7 @@ pub fn spawn_downloader(
     db: Arc<DB>,
     memory_storage: Arc<MemoryStorage>,
     enc_storage: Option<Arc<EncStorage>>,
+    flusher_tx: Option<mpsc::Sender<PendingWrite>>,
     bucket_cmd_tx: mpsc::Sender<BucketCmd>,
     p2p_cmd_tx: mpsc::Sender<P2PCmd>,
     secrets: HashMap<Vec<u8>, Secret>,
@@ -132,6 +135,7 @@ pub fn spawn_downloader(
         db,
         memory_storage,
         enc_storage,
+        flusher_tx,
         bucket_cmd_tx,
         p2p_cmd_tx,
         secrets,
@@ -174,7 +178,8 @@ struct DownloaderState {
     ct_to_folder_id: HashMap<Vec<u8>, Vec<u8>>,           // ct_hash → folder_id
     db: Arc<DB>,
     memory_storage: Arc<MemoryStorage>,
-    enc_storage: Option<Arc<EncStorage>>,
+    enc_storage: Option<Arc<EncStorage>>,  // read-only: restart resume pre-check
+    flusher_tx: Option<mpsc::Sender<PendingWrite>>,
     bucket_cmd_tx: mpsc::Sender<BucketCmd>,
     p2p_cmd_tx: mpsc::Sender<P2PCmd>,
     secrets: HashMap<Vec<u8>, Secret>,
@@ -402,21 +407,23 @@ impl DownloaderState {
             return;
         }
 
-        // — Persist to EncStorage; evict from in-flight RAM budget on success ——
-        if let Some(enc) = &self.enc_storage {
-            match enc.put_raw(&chunk_md_refh, encrypted_data).await {
-                Ok(()) => { self.memory_storage.evict(&chunk_md_refh); }
-                Err(e) => {
-                    warn!(
-                        "BlockReceived: EncStorage put failed for {} — chunk remains in MemoryStorage only: {e}",
-                        hex::encode(&ct_hash),
-                    );
-                }
+        // — Forward to batch flusher for deferred RocksDB persistence ————————
+        // The flusher coalesces writes into a single WriteBatch (every
+        // FLUSH_CHUNK_COUNT items or FLUSH_INTERVAL ms) and evicts chunks from
+        // MemoryStorage once they have landed on disk.
+        if let Some(tx) = &self.flusher_tx {
+            let pw = PendingWrite {
+                chunk_md_refh: chunk_md_refh.clone(),
+                encrypted_data,
+                ct_hash: ct_hash.clone(),
+            };
+            if tx.try_send(pw).is_err() {
+                warn!(
+                    "BlockReceived: flusher channel full for chunk {} — chunk persisted in MemoryStorage only",
+                    hex::encode(&ct_hash),
+                );
             }
         }
-
-        // — Persist to RocksDB bitfield (P10 stub) —————————————————————————
-        mark_received(&self.db, &ct_hash);
 
         // — Update download state —————————————————————————————————————————
         self.in_flight.remove(&(peer_id, ct_hash.clone()));
@@ -669,11 +676,6 @@ impl DownloaderState {
 }
 
 // ── RocksDB bitfield helpers (P10) ────────────────────────────────────────────
-
-fn mark_received(db: &DB, ct_hash: &[u8]) {
-    let key = format!("downloader.recv:{}", hex::encode(ct_hash));
-    let _ = db.put(key.as_bytes(), [0x01u8]);
-}
 
 fn clear_received(db: &DB, ct_hash: &[u8]) {
     let key = format!("downloader.recv:{}", hex::encode(ct_hash));

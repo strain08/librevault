@@ -23,6 +23,7 @@ use crate::chunkstorage::open::OpenStorage;
 use crate::conflict::ConflictDetector;
 use crate::datastream_storage::DataStreamStorage;
 use crate::directory_watcher::{WatcherChange, spawn_directory_watcher};
+use crate::chunk_batch_flusher::spawn_chunk_batch_flusher;
 use crate::downloader::spawn_downloader;
 use crate::indexer::IndexingEvent;
 use crate::indexer::bucket::spawn_bucket_indexer;
@@ -146,10 +147,16 @@ pub async fn spawn_bucket(
         (Some(p2p_tx), Some(sec), Some(fid), Some(enc)) => {
             let mut secrets = HashMap::new();
             secrets.insert(fid.clone(), sec.clone());
+            let flusher = spawn_chunk_batch_flusher(
+                Arc::clone(enc),
+                db.clone(),
+                memory_storage.clone(),
+            );
             let dl = spawn_downloader(
                 db.clone(),
                 memory_storage.clone(),
                 enc_storage.clone(),
+                Some(flusher.tx),
                 cmd_tx.clone(),
                 p2p_tx.clone(),
                 secrets,

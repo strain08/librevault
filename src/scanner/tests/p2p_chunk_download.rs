@@ -34,6 +34,7 @@ use librevault_core::secret::Secret;
 use rocksdb::{DBCompressionType, Options, DB};
 use scanner::bucket::BucketCmd;
 use scanner::chunkstorage::memory::MemoryStorage;
+use scanner::chunk_batch_flusher::spawn_chunk_batch_flusher;
 use scanner::downloader::{DownloaderCmd, spawn_downloader};
 use scanner::p2p::P2PCmd;
 use tempfile::TempDir;
@@ -92,7 +93,7 @@ async fn downloader_decrypt_and_store_chunk() {
     let mut secrets = HashMap::new();
     secrets.insert(folder_id.clone(), secret.clone());
 
-    let dl = spawn_downloader(db, Arc::clone(&mem), None, bucket_tx, p2p_tx, secrets);
+    let dl = spawn_downloader(db, Arc::clone(&mem), None, None, bucket_tx, p2p_tx, secrets);
 
     // Tell the downloader we need this chunk.
     let meta = ObjectMetadata {
@@ -193,7 +194,8 @@ async fn downloader_persists_to_enc_storage() {
     let mut secrets = HashMap::new();
     secrets.insert(folder_id.clone(), secret.clone());
 
-    let dl = spawn_downloader(db, Arc::clone(&mem), Some(Arc::clone(&enc)), bucket_tx, p2p_tx, secrets);
+    let flusher = spawn_chunk_batch_flusher(Arc::clone(&enc), db.clone(), Arc::clone(&mem));
+    let dl = spawn_downloader(db, Arc::clone(&mem), Some(Arc::clone(&enc)), Some(flusher.tx), bucket_tx, p2p_tx, secrets);
 
     // 1. Request chunk
     let meta = ObjectMetadata {
@@ -235,11 +237,14 @@ async fn downloader_persists_to_enc_storage() {
     // 4. Expect AssembleNow
     let _ = timeout(Duration::from_secs(3), bucket_rx.recv()).await.unwrap();
 
-    // 5. Verify it's in EncStorage
+    // 5. Wait for the batch flusher to commit writes (flush interval is 50ms).
+    sleep(Duration::from_millis(200)).await;
+
+    // 6. Verify it's in EncStorage
     let res = enc.get(&chunk_md_refh, None).await.expect("must be in EncStorage");
     assert_eq!(res.chunk, plaintext_bytes);
 
-    // 6. Verify it was EVICTED from MemoryStorage (downloader does this on success)
+    // 7. Verify it was EVICTED from MemoryStorage (flusher does this after disk write)
     assert!(!mem.has(&chunk_md_refh).await.unwrap(), "must be evicted from memory");
 }
 
@@ -264,7 +269,7 @@ async fn downloader_rejects_corrupt_ciphertext() {
     let mut secrets = HashMap::new();
     secrets.insert(folder_id.clone(), secret.clone());
 
-    let dl = spawn_downloader(db, Arc::clone(&mem), None, bucket_tx, p2p_tx, secrets);
+    let dl = spawn_downloader(db, Arc::clone(&mem), None, None, bucket_tx, p2p_tx, secrets);
 
     let meta = ObjectMetadata {
         r#type: ObjectType::File as i32,
@@ -345,7 +350,7 @@ async fn downloader_schedules_rarer_chunk_first() {
     let mut secrets = HashMap::new();
     secrets.insert(folder_id.clone(), secret.clone());
 
-    let dl = spawn_downloader(db, Arc::clone(&mem), None, bucket_tx, p2p_tx, secrets);
+    let dl = spawn_downloader(db, Arc::clone(&mem), None, None, bucket_tx, p2p_tx, secrets);
 
     // Register two needed chunks.
     let meta = ObjectMetadata {

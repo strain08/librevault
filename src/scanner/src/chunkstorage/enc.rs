@@ -33,7 +33,7 @@ use librevault_core::proto::meta::{EncryptedData, EncryptionMetadata};
 use librevault_core::proto::ReferenceHash;
 use librevault_core::secret::Secret;
 use prost::Message;
-use rocksdb::{DB, IteratorMode, PrefixRange, ReadOptions};
+use rocksdb::{DB, IteratorMode, PrefixRange, ReadOptions, WriteBatch};
 use tracing::trace;
 
 use crate::chunkstorage::{ChunkLocationHint, ChunkProvider, ChunkSink, ChunkStorageError, QueryResult};
@@ -83,6 +83,48 @@ impl EncStorage {
             Some(ReferenceHash { multihash: hash_bytes })
         })
         .collect()
+    }
+
+    /// Write multiple encrypted chunks in a single [`WriteBatch`], skipping any
+    /// that are already stored (idempotent per item).  Each item is verified via
+    /// AES-GCM-SIV tag before being added to the batch (Rule 3).
+    ///
+    /// Returns the [`ReferenceHash`]es of items that were actually written (i.e.
+    /// not already present), so callers can evict those from in-flight RAM caches.
+    pub fn put_many_raw(
+        &self,
+        items: &[(ReferenceHash, EncryptedData)],
+    ) -> Result<Vec<ReferenceHash>, ChunkStorageError> {
+        if items.is_empty() {
+            return Ok(vec![]);
+        }
+
+        let sym_key = self.secret.get_symmetric_key().map_err(|_| {
+            ChunkStorageError::InternalError(Box::new(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "EncStorage::put_many_raw requires at least a Decrypter (B) secret",
+            )))
+        })?;
+
+        let mut batch = WriteBatch::default();
+        let mut written = Vec::with_capacity(items.len());
+
+        for (hash, data) in items {
+            let key = self.db_key(hash);
+            if self.db.get(&key).map_err(|e| ChunkStorageError::InternalError(Box::new(e)))?.is_some() {
+                continue;
+            }
+            let _ = data.decrypt(&sym_key).ok_or(ChunkStorageError::HashMismatch)?;
+            batch.put(&key, data.encode_to_vec());
+            written.push(hash.clone());
+        }
+
+        if !written.is_empty() {
+            self.db.write(batch).map_err(|e| ChunkStorageError::InternalError(Box::new(e)))?;
+            trace!("EncStorage::put_many_raw wrote {} chunks", written.len());
+        }
+
+        Ok(written)
     }
 
     pub fn delete(&self, hash: &ReferenceHash) -> Result<(), ChunkStorageError> {

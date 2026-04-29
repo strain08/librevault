@@ -13,10 +13,11 @@
 pub enum IndexerPreset {
     /// Index quietly in the background.  One indexer thread, below-normal
     /// I/O priority, 256 KiB read buffer (assumes SSD; HDD tuning is Phase 3.5).
-    #[default]
+
     Responsivity,
     /// Use most of the machine to finish indexing quickly.  N-1 indexer threads,
     /// normal priority, 512 KiB read buffer (assumes SSD).
+    #[default]
     Speed,
 }
 
