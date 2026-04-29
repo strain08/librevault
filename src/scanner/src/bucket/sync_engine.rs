@@ -515,6 +515,16 @@ pub(super) async fn apply_remote_meta(
     match outcome {
         ConflictOutcome::Identical => {
             tracing::info!("apply_remote_meta: Identical, skipping");
+            // If the file is absent from disk (e.g., deleted externally after a clean
+            // sync), the content is the same but we still need to assemble it.
+            let missing = PointerPath::from(remote_meta.path.clone())
+                .as_path(Some(&ctx.root))
+                .map(|p| !p.exists())
+                .unwrap_or(false);
+            if missing {
+                tracing::info!("apply_remote_meta: Identical but file missing on disk — assembling");
+                request_or_assemble(ctx, remote_meta).await;
+            }
         }
         ConflictOutcome::LocalAhead => {
             tracing::info!(path = %hex::encode(&remote_meta.path), "apply_remote_meta: LocalAhead, skipping");
