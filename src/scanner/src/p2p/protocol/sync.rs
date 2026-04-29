@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use futures::{StreamExt, stream};
 use tokio::sync::mpsc;
 use libp2p::{PeerId, request_response};
 use prost::Message;
@@ -184,26 +185,30 @@ pub(crate) async fn on_block_request(
     );
 
     const SUB_BATCH: usize = 16;
-    let mut reply_chunks: Vec<BlockReplyItem> = Vec::with_capacity(SUB_BATCH);
-    for item in block_req.chunks {
-        if let Some(chunk) = build_block_reply(&state, &peer, &folder_id, &item.ct_hash, item.offset, item.size).await {
-            reply_chunks.push(chunk);
-            if reply_chunks.len() >= SUB_BATCH {
+
+    stream::iter(block_req.chunks)
+        .map(|item| {
+            let state = state.clone();
+            let folder_id = folder_id.clone();
+            async move {
+                build_block_reply(&state, &peer, &folder_id, &item.ct_hash, item.offset, item.size).await
+            }
+        })
+        .buffer_unordered(SUB_BATCH)
+        .filter_map(|x| async move { x })
+        .chunks(SUB_BATCH)
+        .for_each(|batch| {
+            let cmd_tx = cmd_tx.clone();
+            let folder_id = folder_id.clone();
+            async move {
                 let _ = cmd_tx.send(P2PCmd::SendPushBlockReply {
                     peer_id: peer,
-                    folder_id: folder_id.clone(),
-                    reply: BlockReply { chunks: std::mem::take(&mut reply_chunks) },
+                    folder_id,
+                    reply: BlockReply { chunks: batch },
                 }).await;
             }
-        }
-    }
-    if !reply_chunks.is_empty() {
-        let _ = cmd_tx.send(P2PCmd::SendPushBlockReply {
-            peer_id: peer,
-            folder_id,
-            reply: BlockReply { chunks: reply_chunks },
-        }).await;
-    }
+        })
+        .await;
 }
 
 async fn build_block_reply(

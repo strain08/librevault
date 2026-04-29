@@ -287,6 +287,11 @@ impl DownloaderState {
                 ct_hashes.len(),
                 hex::encode(&folder_id),
             );
+            // Clear Done state so a future re-download (e.g. same ct_hashes after GC)
+            // falls through to the EncStorage pre-check rather than fast-pathing again.
+            for ct in &ct_hashes {
+                self.needed_chunks.remove(ct);
+            }
             let _ = self.bucket_cmd_tx.try_send(BucketCmd::AssembleNow { meta });
             return;
         }
@@ -431,9 +436,12 @@ impl DownloaderState {
         }
         for key in &completed_keys {
             if let Some(progress) = self.file_progress.remove(key) {
-                // Clean up bitfield entries for this file's chunks.
+                // Clean up bitfield entries and Done state for this file's chunks.
+                // Done state must be cleared so that a resurrection (same ct_hashes,
+                // GC'd enc storage) doesn't fast-path to AssembleNow with no chunks.
                 for ct in &progress.chunk_ct_hashes {
                     clear_received(&self.db, ct);
+                    self.needed_chunks.remove(ct);
                 }
                 debug!(
                     "All chunks ready for file {:?} in folder {} — triggering assembly",
