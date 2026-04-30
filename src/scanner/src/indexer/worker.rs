@@ -165,7 +165,7 @@ async fn do_index(wrapped: WrappedIndexingTask, preset: IndexerPreset) -> io::Re
             RawFileContent::Inline(plaintext) => {
                 let enc_meta = EncryptionMetadata {
                     kid: 0,
-                    algorithm: Some(Algorithm::AesGcmSiv(AesGcmSivAlgorithm::initialize())),
+                    algorithm: Some(Algorithm::AesGcmSiv(AesGcmSivAlgorithm::deterministic_from_plaintext(&plaintext))),
                 };
                 let enc_data = EncryptedData::encrypt(&plaintext, &enc_key, enc_meta);
                 object.content = Some(Content::InlineData(enc_data));

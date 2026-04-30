@@ -17,6 +17,14 @@ use aes_gcm_siv::aead::Aead;
 use aes_gcm_siv::{Aes256GcmSiv, Key, KeyInit, Nonce};
 use rand::Rng;
 
+impl AesGcmSivAlgorithm {
+    pub fn deterministic_from_plaintext(plaintext: &[u8]) -> Self {
+        let digest = blake3::hash(plaintext);
+        let nonce = digest.as_bytes()[..12].to_vec();
+        Self { nonce }
+    }
+}
+
 /// Initialize an algorithm-parameters struct with fresh random values.
 ///
 /// The only current implementation generates a 12-byte random nonce for

@@ -40,10 +40,15 @@ pub struct PendingWrite {
     pub ct_hash: Vec<u8>,
 }
 
+pub enum FlusherCmd {
+    Write(PendingWrite),
+    Flush(tokio::sync::oneshot::Sender<()>),
+}
+
 /// Handle to the [`ChunkBatchFlusher`] task.  Drop to shut it down (channel close
 /// drains the remaining buffer before the task exits).
 pub struct ChunkBatchFlusherHandle {
-    pub tx: mpsc::Sender<PendingWrite>,
+    pub tx: mpsc::Sender<FlusherCmd>,
     _task: JoinHandle<()>,
 }
 
@@ -66,7 +71,7 @@ pub fn spawn_chunk_batch_flusher(
 // ── Task internals ────────────────────────────────────────────────────────────
 
 async fn run_flusher(
-    mut rx: mpsc::Receiver<PendingWrite>,
+    mut rx: mpsc::Receiver<FlusherCmd>,
     enc_storage: Arc<EncStorage>,
     bitfield_db: Arc<DB>,
     memory_storage: Arc<MemoryStorage>,
@@ -77,11 +82,19 @@ async fn run_flusher(
 
     loop {
         tokio::select! {
-            item = rx.recv() => {
-                let Some(item) = item else { break };
-                buf.push(item);
-                if buf.len() >= FLUSH_CHUNK_COUNT {
-                    flush(&mut buf, &enc_storage, &bitfield_db, &memory_storage);
+            cmd = rx.recv() => {
+                let Some(cmd) = cmd else { break };
+                match cmd {
+                    FlusherCmd::Write(item) => {
+                        buf.push(item);
+                        if buf.len() >= FLUSH_CHUNK_COUNT {
+                            flush(&mut buf, &enc_storage, &bitfield_db, &memory_storage);
+                        }
+                    }
+                    FlusherCmd::Flush(tx) => {
+                        flush(&mut buf, &enc_storage, &bitfield_db, &memory_storage);
+                        let _ = tx.send(());
+                    }
                 }
             }
             _ = flush_tick.tick() => {

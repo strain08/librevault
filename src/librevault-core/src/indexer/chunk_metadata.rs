@@ -32,7 +32,7 @@ impl ChunkMetadataIndexer for ChunkMetadata {
     }
 
     fn compute_from_buf(data: &[u8], key: &[u8], kid: u32) -> Self {
-        let algorithm = AesGcmSivAlgorithm::initialize();
+        let algorithm = AesGcmSivAlgorithm::deterministic_from_plaintext(data);
         let encryption_metadata = EncryptionMetadata {
             algorithm: Some(Algorithm::AesGcmSiv(algorithm)),
             kid,

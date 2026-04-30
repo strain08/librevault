@@ -44,7 +44,7 @@ use tokio::task::JoinHandle;
 use tracing::{debug, warn};
 
 use crate::bucket::BucketCmd;
-use crate::chunk_batch_flusher::PendingWrite;
+use crate::chunk_batch_flusher::{FlusherCmd, PendingWrite};
 use crate::chunkstorage::enc::EncStorage;
 use crate::chunkstorage::memory::MemoryStorage;
 use crate::chunkstorage::ChunkSink;
@@ -116,7 +116,7 @@ pub fn spawn_downloader(
     db: Arc<DB>,
     memory_storage: Arc<MemoryStorage>,
     enc_storage: Option<Arc<EncStorage>>,
-    flusher_tx: Option<mpsc::Sender<PendingWrite>>,
+    flusher_tx: Option<mpsc::Sender<FlusherCmd>>,
     bucket_cmd_tx: mpsc::Sender<BucketCmd>,
     p2p_cmd_tx: mpsc::Sender<P2PCmd>,
     secrets: HashMap<Vec<u8>, Secret>,
@@ -179,7 +179,7 @@ struct DownloaderState {
     db: Arc<DB>,
     memory_storage: Arc<MemoryStorage>,
     enc_storage: Option<Arc<EncStorage>>,  // read-only: restart resume pre-check
-    flusher_tx: Option<mpsc::Sender<PendingWrite>>,
+    flusher_tx: Option<mpsc::Sender<FlusherCmd>>,
     bucket_cmd_tx: mpsc::Sender<BucketCmd>,
     p2p_cmd_tx: mpsc::Sender<P2PCmd>,
     secrets: HashMap<Vec<u8>, Secret>,
@@ -417,7 +417,7 @@ impl DownloaderState {
                 encrypted_data,
                 ct_hash: ct_hash.clone(),
             };
-            if tx.try_send(pw).is_err() {
+            if tx.try_send(FlusherCmd::Write(pw)).is_err() {
                 warn!(
                     "BlockReceived: flusher channel full for chunk {} — chunk persisted in MemoryStorage only",
                     hex::encode(&ct_hash),
@@ -443,6 +443,18 @@ impl DownloaderState {
         }
         for key in &completed_keys {
             if let Some(progress) = self.file_progress.remove(key) {
+                // §2.7 — if a flusher is active, we MUST wait for it to finish
+                // persisting all chunks to EncStorage BEFORE triggering assembly.
+                // This ensures that the Assembler can reliably evict them from
+                // EncStorage once they are materialized into the user file.
+                if let Some(tx) = &self.flusher_tx {
+                    let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+                    if tx.send(FlusherCmd::Flush(reply_tx)).await.is_ok() {
+                        let _ = reply_rx.await;
+                        debug!("Downloader: flush complete, triggering assembly");
+                    }
+                }
+
                 // Clean up bitfield entries and Done state for this file's chunks.
                 // Done state must be cleared so that a resurrection (same ct_hashes,
                 // GC'd enc storage) doesn't fast-path to AssembleNow with no chunks.

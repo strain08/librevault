@@ -28,6 +28,7 @@ use super::{BucketCmd, BucketContext, BucketState, DEBOUNCE_MS, DeferredMeta};
 pub(super) enum ApplyOutcome {
     Nothing,
     DeletionApplied(ObjectMetadata),
+    ArrivalApplied(ObjectMetadata),
     Deferred,
 }
 
@@ -95,12 +96,19 @@ pub(super) async fn on_cmd(cmd: BucketCmd, ctx: &BucketContext, state: &mut Buck
                 ApplyOutcome::DeletionApplied(del_meta) => {
                     on_deletion_applied(del_meta, ctx, state).await;
                 }
+                ApplyOutcome::ArrivalApplied(meta) => {
+                    on_remote_applied(meta, ctx, state).await;
+                }
             }
         }
 
         BucketCmd::AssembleNow { meta } => {
             if let Err(e) = ctx.assembler.assemble(&meta).await {
                 tracing::warn!("AssembleNow failed: {e}");
+            } else {
+                // §2.7 — assembly successful; record in path_index to skip echo-indexing
+                // and incorporate into the local snapshot chain so our head advances.
+                on_remote_applied(meta, ctx, state).await;
             }
         }
 
@@ -300,6 +308,45 @@ async fn on_deletion_applied(
     state.record_deletion(path_bytes, snap_ref, abs_path);
 }
 
+/// Record a remote file arrival in the local snapshot chain, update path_index
+/// to skip echo-indexing, and clear any pending debounce entry.
+async fn on_remote_applied(
+    meta: ObjectMetadata,
+    ctx: &BucketContext,
+    state: &mut BucketState,
+) {
+    let path_bytes = meta.path.clone();
+    let mtime = meta.filetimes.as_ref().map(|ft| ft.mtime).unwrap_or(0);
+
+    // ── All I/O first ─────────────────────────────────────────────────────────
+    ctx.path_index.upsert(&path_bytes, mtime).await;
+
+    let obj_ref = ctx.objstore.put_entity(&meta);
+    let snap = Snapshot {
+        parents: state.snapshot_ref().cloned().into_iter().collect(),
+        r#type: SnapshotType::Delta as i32,
+        object_md: vec![obj_ref],
+        datastream: vec![],
+    };
+    let snap_ref = ctx.snapstore.put_entity(&snap);
+    info!(
+        path = %hex::encode(&path_bytes),
+        snap_ref = %hex::encode(&snap_ref.multihash[..4]),
+        "recorded remote version in snapshot chain"
+    );
+
+    ctx.bucket_state_store
+        .set_last_snapshot_ref(Some(&snap_ref))
+        .await;
+
+    let abs_path = PointerPath::from(path_bytes.clone())
+        .as_path(Some(&ctx.root))
+        .ok();
+
+    // ── Atomic state transition ────────────────────────────────────────────────
+    state.record_remote_arrival(snap_ref, abs_path);
+}
+
 // ── Watcher logic ──────────────────────────────────────────────────────────────
 
 async fn process_ready_change(
@@ -432,7 +479,10 @@ async fn mtime_unchanged(path: &Path, ctx: &BucketContext) -> bool {
 
 /// Assemble `meta` directly if all its chunks are already available locally, or
 /// send it to the Downloader if any chunks still need to be fetched (§2.7).
-pub(super) async fn request_or_assemble(ctx: &BucketContext, meta: ObjectMetadata) {
+///
+/// Returns `true` if the assembly was initiated immediately and completed
+/// synchronously (InlineData, Empty, or all chunks already in DB).
+pub(super) async fn request_or_assemble(ctx: &BucketContext, meta: ObjectMetadata) -> bool {
     ctx.objstore.put_entity(&meta);
 
     match &meta.content {
@@ -443,8 +493,9 @@ pub(super) async fn request_or_assemble(ctx: &BucketContext, meta: ObjectMetadat
                     None => {
                         if let Err(e) = ctx.assembler.assemble(&meta).await {
                             tracing::warn!("request_or_assemble: assemble failed: {e}");
+                            return false;
                         }
-                        return;
+                        return true;
                     }
                 };
                 let chunk_md_pairs: Vec<(Vec<u8>, librevault_core::proto::ChunkMetadata)> = ds
@@ -461,8 +512,9 @@ pub(super) async fn request_or_assemble(ctx: &BucketContext, meta: ObjectMetadat
                 if chunk_md_pairs.is_empty() {
                     if let Err(e) = ctx.assembler.assemble(&meta).await {
                         tracing::warn!("request_or_assemble: assemble (empty stream) failed: {e}");
+                        return false;
                     }
-                    return;
+                    return true;
                 }
 
                 let folder_id = ctx.folder_id.clone().unwrap_or_default();
@@ -471,16 +523,21 @@ pub(super) async fn request_or_assemble(ctx: &BucketContext, meta: ObjectMetadat
                     meta,
                     chunk_mds: chunk_md_pairs,
                 });
+                false
             } else {
                 if let Err(e) = ctx.assembler.assemble(&meta).await {
                     tracing::warn!("request_or_assemble: assemble failed (no downloader): {e}");
+                    return false;
                 }
+                true
             }
         }
         _ => {
             if let Err(e) = ctx.assembler.assemble(&meta).await {
                 tracing::warn!("request_or_assemble: assemble failed: {e}");
+                return false;
             }
+            true
         }
     }
 }
@@ -523,7 +580,9 @@ pub(super) async fn apply_remote_meta(
                 .unwrap_or(false);
             if missing {
                 tracing::info!("apply_remote_meta: Identical but file missing on disk — assembling");
-                request_or_assemble(ctx, remote_meta).await;
+                if request_or_assemble(ctx, remote_meta.clone()).await {
+                    return ApplyOutcome::ArrivalApplied(remote_meta);
+                }
             }
         }
         ConflictOutcome::LocalAhead => {
@@ -538,9 +597,12 @@ pub(super) async fn apply_remote_meta(
             }
             tracing::info!("apply_remote_meta: NewPath, assembling");
             let is_deletion = remote_meta.r#type == ObjectType::Deleted as i32;
-            request_or_assemble(ctx, remote_meta.clone()).await;
-            if is_deletion {
-                return ApplyOutcome::DeletionApplied(remote_meta);
+            if request_or_assemble(ctx, remote_meta.clone()).await {
+                if is_deletion {
+                    return ApplyOutcome::DeletionApplied(remote_meta);
+                } else {
+                    return ApplyOutcome::ArrivalApplied(remote_meta);
+                }
             }
         }
         ConflictOutcome::NoConflict => {
@@ -552,9 +614,12 @@ pub(super) async fn apply_remote_meta(
             }
             tracing::info!("apply_remote_meta: NoConflict, assembling");
             let is_deletion = remote_meta.r#type == ObjectType::Deleted as i32;
-            request_or_assemble(ctx, remote_meta.clone()).await;
-            if is_deletion {
-                return ApplyOutcome::DeletionApplied(remote_meta);
+            if request_or_assemble(ctx, remote_meta.clone()).await {
+                if is_deletion {
+                    return ApplyOutcome::DeletionApplied(remote_meta);
+                } else {
+                    return ApplyOutcome::ArrivalApplied(remote_meta);
+                }
             }
         }
         ConflictOutcome::Conflict {
@@ -596,9 +661,12 @@ pub(super) async fn apply_remote_meta(
                 }
                 let is_deletion = resolution.winner.r#type == ObjectType::Deleted as i32;
                 let winner = resolution.winner;
-                request_or_assemble(ctx, winner.clone()).await;
-                if is_deletion {
-                    return ApplyOutcome::DeletionApplied(winner);
+                if request_or_assemble(ctx, winner.clone()).await {
+                    if is_deletion {
+                        return ApplyOutcome::DeletionApplied(winner);
+                    } else {
+                        return ApplyOutcome::ArrivalApplied(winner);
+                    }
                 }
             } else {
                 let copy_path = conflict_copy_path(

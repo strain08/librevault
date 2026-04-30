@@ -111,6 +111,25 @@ impl BucketState {
         debug_assert!(abs_path.as_ref().map_or(true, |p| !self.pending.contains_key(p)));
     }
 
+    /// Atomically record the outcome of applying a remote file: advance the
+    /// snapshot pointer and clear any pending debounce entry for the path.
+    pub(super) fn record_remote_arrival(
+        &mut self,
+        snap_ref: ReferenceHash,
+        abs_path: Option<PathBuf>,
+    ) {
+        self.last_snapshot_ref = Some(snap_ref);
+        if let Some(ref path) = abs_path {
+            self.pending.remove(path);
+        }
+        tracing::trace!(
+            snap_ref = %hex::encode(&self.last_snapshot_ref.as_ref().unwrap().multihash[..4]),
+            "remote arrival recorded",
+        );
+        debug_assert!(self.last_snapshot_ref.is_some());
+        debug_assert!(abs_path.as_ref().map_or(true, |p| !self.pending.contains_key(p)));
+    }
+
     /// Drain all deferred metas whose path appears in `indexed_paths`, returning
     /// them for re-queuing.  The remainder stays in `deferred_remote_metas`.
     pub(super) fn take_deferred_for(
