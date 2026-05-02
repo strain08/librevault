@@ -10,17 +10,26 @@ use libp2p_identity::Keypair;
 use librevault_core::proto::PathRevision;
 use librevault_core::secret::Secret;
 use scanner::p2p::{FolderConfig, spawn_p2p};
+use scanner::folder_engine::FolderCmd;
+use tokio::sync::mpsc;
 use tokio::time::{sleep, timeout};
 
-fn make_node(secret: &Secret) -> scanner::p2p::P2PHandle {
+async fn make_node(secret: &Secret) -> scanner::p2p::P2PHandle {
     let keypair = Keypair::generate_ed25519();
-    spawn_p2p(keypair, vec![FolderConfig {
-        root_path: Default::default(),
+    let node = spawn_p2p(keypair);
+    
+    let (tx, _) = mpsc::channel::<FolderCmd>(16);
+    node.register_folder(FolderConfig {
+        folder_id: secret.get_id(),
         secret: secret.clone(),
-        meta_store: None,
+        folder_tx: tx,
         dss: None,
         chunk_store: None,
-    }])
+        enc_storage: None,
+        meta_store: None,
+    }).await;
+    
+    node
 }
 
 /// Publishing on a lone node (no peers) must not panic.
@@ -30,7 +39,7 @@ fn make_node(secret: &Secret) -> scanner::p2p::P2PHandle {
 async fn publish_without_peers_does_not_panic() {
     let secret = Secret::random();
     let folder_id = secret.get_id();
-    let node = make_node(&secret);
+    let node = make_node(&secret).await;
 
     node.publish_have_chunk(folder_id.clone(), vec![0xde, 0xad, 0xbe, 0xef]).await;
     node.publish_have_meta(
@@ -53,8 +62,8 @@ async fn publish_after_auth_does_not_error() {
     let secret = Secret::random();
     let folder_id = secret.get_id();
 
-    let node_a = make_node(&secret);
-    let node_b = make_node(&secret);
+    let node_a = make_node(&secret).await;
+    let node_b = make_node(&secret).await;
 
     // Wait for node_a to listen.
     let addr_a = timeout(Duration::from_secs(5), async {

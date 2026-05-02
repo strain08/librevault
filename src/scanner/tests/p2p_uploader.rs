@@ -29,7 +29,7 @@ use librevault_core::secret::Secret;
 use rocksdb::{DBCompressionType, Options, DB};
 use scanner::chunkstorage::{ChunkLocationHint, ChunkProvider, ChunkStorageError, QueryResult};
 use scanner::datastream_storage::DataStreamStorage;
-use scanner::downloader::DownloaderCmd;
+use scanner::folder_engine::FolderCmd;
 use scanner::p2p::{FolderConfig, P2PCmd, spawn_p2p};
 use tempfile::TempDir;
 use tokio::sync::mpsc;
@@ -128,35 +128,30 @@ async fn uploader_serves_block_to_authenticated_peer() {
     store.insert(&chunk_md_refh, plaintext_bytes.clone());
 
     // Spawn Node A (uploader) with the chunk already in its store.
-    let node_a = spawn_p2p(
-        Keypair::generate_ed25519(),
-        vec![FolderConfig {
-            root_path: Default::default(),
-            secret: secret.clone(),
-            meta_store: None,
-            dss: Some(dss_a),
-            chunk_store: Some(Arc::new(store)),
-        }],
-    );
+    let node_a = spawn_p2p(Keypair::generate_ed25519());
+    let (folder_tx_a, _rx_a) = mpsc::channel::<FolderCmd>(8);
+    node_a.register_folder(FolderConfig {
+        folder_id: folder_id.clone(),
+        secret: secret.clone(),
+        folder_tx: folder_tx_a,
+        dss: Some(dss_a),
+        chunk_store: Some(Arc::new(store)),
+        enc_storage: None,
+        meta_store: None,
+    }).await;
 
-    // Spawn Node B (requester) with a fake downloader channel.
-    let node_b = spawn_p2p(
-        Keypair::generate_ed25519(),
-        vec![FolderConfig {
-            root_path: Default::default(),
-            secret: secret.clone(),
-            meta_store: None,
-            dss: None,
-            chunk_store: None,
-        }],
-    );
-
-    let (dl_tx, mut dl_rx) = mpsc::channel::<DownloaderCmd>(16);
-    node_b
-        .cmd_tx()
-        .send(P2PCmd::RegisterDownloader { folder_id: folder_id.clone(), tx: dl_tx })
-        .await
-        .unwrap();
+    // Spawn Node B (requester); blocks arrive via FolderCmd::BlocksReceived.
+    let node_b = spawn_p2p(Keypair::generate_ed25519());
+    let (folder_tx_b, mut folder_rx_b) = mpsc::channel::<FolderCmd>(16);
+    node_b.register_folder(FolderConfig {
+        folder_id: folder_id.clone(),
+        secret: secret.clone(),
+        folder_tx: folder_tx_b,
+        dss: None,
+        chunk_store: None,
+        enc_storage: None,
+        meta_store: None,
+    }).await;
 
     // Connect and authenticate.
     let addr_a = wait_for_addr(&node_a).await;
@@ -196,15 +191,18 @@ async fn uploader_serves_block_to_authenticated_peer() {
         .await
         .unwrap();
 
-    // Node B's fake downloader must receive BlockReceived.
-    let cmd = timeout(Duration::from_secs(5), dl_rx.recv())
+    // Node B's folder channel must receive BlocksReceived with the chunk.
+    let cmd = timeout(Duration::from_secs(5), folder_rx_b.recv())
         .await
-        .expect("BlockReceived must arrive within 5s")
-        .expect("downloader channel must not close");
+        .expect("BlocksReceived must arrive within 5s")
+        .expect("folder channel must not close");
 
     let (rx_ct_hash, rx_data) = match cmd {
-        DownloaderCmd::BlockReceived { ct_hash, data, .. } => (ct_hash, data),
-        _other => panic!("Expected BlockReceived"),
+        FolderCmd::BlocksReceived { chunks, .. } => {
+            let (ct, data) = chunks.into_iter().next().expect("at least one chunk");
+            (ct, data)
+        }
+        _other => panic!("Expected BlocksReceived"),
     };
 
     assert_eq!(rx_ct_hash, ct_hash, "received ct_hash must match requested ct_hash");
@@ -236,35 +234,30 @@ async fn uploader_rejects_unauthenticated_peer() {
     let mut store = TestChunkStore::new();
     store.insert(&chunk_md_refh, plaintext_bytes);
 
-    let node_a = spawn_p2p(
-        Keypair::generate_ed25519(),
-        vec![FolderConfig {
-            root_path: Default::default(),
-            secret: secret_a.clone(),
-            meta_store: None,
-            dss: Some(dss_a),
-            chunk_store: Some(Arc::new(store)),
-        }],
-    );
+    let node_a = spawn_p2p(Keypair::generate_ed25519());
+    let (folder_tx_a, _rx_a) = mpsc::channel::<FolderCmd>(8);
+    node_a.register_folder(FolderConfig {
+        folder_id: folder_id_a.clone(),
+        secret: secret_a.clone(),
+        folder_tx: folder_tx_a,
+        dss: Some(dss_a),
+        chunk_store: Some(Arc::new(store)),
+        enc_storage: None,
+        meta_store: None,
+    }).await;
 
     // Node B uses a different secret — it cannot authenticate with Node A.
-    let node_b = spawn_p2p(
-        Keypair::generate_ed25519(),
-        vec![FolderConfig {
-            root_path: Default::default(),
-            secret: secret_b.clone(),
-            meta_store: None,
-            dss: None,
-            chunk_store: None,
-        }],
-    );
-
-    let (dl_tx, mut dl_rx) = mpsc::channel::<DownloaderCmd>(16);
-    node_b
-        .cmd_tx()
-        .send(P2PCmd::RegisterDownloader { folder_id: folder_id_b.clone(), tx: dl_tx })
-        .await
-        .unwrap();
+    let node_b = spawn_p2p(Keypair::generate_ed25519());
+    let (folder_tx_b, mut folder_rx_b) = mpsc::channel::<FolderCmd>(16);
+    node_b.register_folder(FolderConfig {
+        folder_id: folder_id_b.clone(),
+        secret: secret_b.clone(),
+        folder_tx: folder_tx_b,
+        dss: None,
+        chunk_store: None,
+        enc_storage: None,
+        meta_store: None,
+    }).await;
 
     // Connect — Noise XX succeeds, but the folder handshake will fail.
     let addr_a = wait_for_addr(&node_a).await;
@@ -294,11 +287,11 @@ async fn uploader_rejects_unauthenticated_peer() {
     // (outbound failure for the unconnected random peer) but BlockReceived must not.
     let deadline = Duration::from_millis(500);
     loop {
-        match timeout(deadline, dl_rx.recv()).await {
-            Ok(Some(DownloaderCmd::BlockReceived { .. })) => {
+        match timeout(deadline, folder_rx_b.recv()).await {
+            Ok(Some(FolderCmd::BlocksReceived { .. })) => {
                 panic!("unauthenticated peer must not receive a BlockReply");
             }
-            Ok(Some(_)) => continue, // BlockFailed or similar — expected, keep draining
+            Ok(Some(_)) => continue, // BlocksFailed or similar — expected, keep draining
             _ => break,              // timeout or channel closed
         }
     }

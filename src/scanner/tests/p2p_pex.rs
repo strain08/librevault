@@ -7,19 +7,26 @@
 
 use std::time::Duration;
 use librevault_core::secret::Secret;
+use scanner::folder_engine::FolderCmd;
 use scanner::p2p::{FolderConfig, P2PHandle, spawn_p2p, Multiaddr};
 use libp2p_identity::Keypair;
+use tokio::sync::mpsc;
 use tokio::time::{sleep, timeout};
 
-fn make_node(secret: &Secret) -> P2PHandle {
+async fn make_node(secret: &Secret) -> P2PHandle {
     let keypair = Keypair::generate_ed25519();
-    spawn_p2p(keypair, vec![FolderConfig {
-        root_path: Default::default(),
+    let p2p = spawn_p2p(keypair);
+    let (folder_tx, _rx) = mpsc::channel::<FolderCmd>(8);
+    p2p.register_folder(FolderConfig {
+        folder_id: secret.get_id(),
         secret: secret.clone(),
-        meta_store: None,
+        folder_tx,
         dss: None,
         chunk_store: None,
-    }])
+        enc_storage: None,
+        meta_store: None,
+    }).await;
+    p2p
 }
 
 async fn get_ipv4_addr(node: &P2PHandle) -> Multiaddr {
@@ -42,9 +49,9 @@ async fn test_pex_discovery() {
     let secret = Secret::random();
     let folder_id = secret.get_id();
 
-    let node_a = make_node(&secret);
-    let node_b = make_node(&secret);
-    let node_c = make_node(&secret);
+    let node_a = make_node(&secret).await;
+    let node_b = make_node(&secret).await;
+    let node_c = make_node(&secret).await;
 
     let addr_a = get_ipv4_addr(&node_a).await;
     let addr_b = get_ipv4_addr(&node_b).await;

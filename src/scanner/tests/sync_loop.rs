@@ -25,9 +25,10 @@ use std::path::Path;
 use std::time::Duration;
 
 use libp2p_identity::Keypair;
-use scanner::bucket::{BucketConfig, spawn_bucket};
+use scanner::bucket::BucketConfig;
 use scanner::indexer::preset::IndexerPreset;
-use scanner::p2p::{FolderConfig, spawn_p2p};
+use scanner::p2p::spawn_p2p;
+use scanner::folder_engine::spawn_folder_engine;
 use librevault_core::secret::Secret;
 use tempfile::TempDir;
 use tokio::time::{sleep, timeout};
@@ -139,32 +140,26 @@ async fn two_node_full_sync() {
         fs::write(&path, data).unwrap();
     }
 
-    // Spawn P2P nodes (FolderConfig with meta_store:None — the bucket registers it).
-    let node_a = spawn_p2p(
-        Keypair::generate_ed25519(),
-        vec![FolderConfig { root_path: Default::default(), secret: secret.clone(), meta_store: None, dss: None, chunk_store: None }],
-    );
-    let node_b = spawn_p2p(
-        Keypair::generate_ed25519(),
-        vec![FolderConfig { root_path: Default::default(), secret: secret.clone(), meta_store: None, dss: None, chunk_store: None }],
-    );
+    // Spawn P2P nodes.
+    let node_a = spawn_p2p(Keypair::generate_ed25519());
+    let node_b = spawn_p2p(Keypair::generate_ed25519());
 
-    // Spawn buckets (Speed preset so tests finish quickly).
+    // Spawn folder engines.
     let cfg_a = BucketConfig { indexer_preset: IndexerPreset::Speed, ..Default::default() };
     let cfg_b = BucketConfig { indexer_preset: IndexerPreset::Speed, ..Default::default() };
 
-    let bucket_a = spawn_bucket(
+    let folder_a = spawn_folder_engine(
         dir_a.path().to_path_buf(),
         cfg_a,
-        Some(node_a.cmd_tx()),
-        Some(secret.clone()),
+        secret.clone(),
+        &node_a,
     ).await.unwrap();
 
-    let _bucket_b = spawn_bucket(
+    let _folder_b = spawn_folder_engine(
         dir_b.path().to_path_buf(),
         cfg_b,
-        Some(node_b.cmd_tx()),
-        Some(secret.clone()),
+        secret.clone(),
+        &node_b,
     ).await.unwrap();
 
     // Connect the two nodes.
@@ -184,7 +179,7 @@ async fn two_node_full_sync() {
     .expect("nodes must authenticate within 10s");
 
     // Trigger a full re-index on Node A.
-    bucket_a.reindex_all().await;
+    folder_a.force_reindex().await;
 
     // Wait for Node B's folder to contain the same files as Node A's.
     timeout(Duration::from_secs(30), async {
@@ -238,34 +233,28 @@ async fn conflict_copy_created_on_concurrent_edit() {
     fs::write(dir_b.path().join("shared.txt"), b_version).unwrap();
 
     // Spawn P2P and buckets — NOT yet connected to each other.
-    let node_a = spawn_p2p(
-        Keypair::generate_ed25519(),
-        vec![FolderConfig { root_path: Default::default(), secret: secret.clone(), meta_store: None, dss: None, chunk_store: None }],
-    );
-    let node_b = spawn_p2p(
-        Keypair::generate_ed25519(),
-        vec![FolderConfig { root_path: Default::default(), secret: secret.clone(), meta_store: None, dss: None, chunk_store: None }],
-    );
+    let node_a = spawn_p2p(Keypair::generate_ed25519());
+    let node_b = spawn_p2p(Keypair::generate_ed25519());
 
     let cfg = BucketConfig { indexer_preset: IndexerPreset::Speed, ..Default::default() };
 
-    let bucket_a = spawn_bucket(
+    let folder_a = spawn_folder_engine(
         dir_a.path().to_path_buf(),
         cfg.clone(),
-        Some(node_a.cmd_tx()),
-        Some(secret.clone()),
+        secret.clone(),
+        &node_a,
     ).await.unwrap();
 
-    let _bucket_b = spawn_bucket(
+    let folder_b = spawn_folder_engine(
         dir_b.path().to_path_buf(),
         cfg,
-        Some(node_b.cmd_tx()),
-        Some(secret.clone()),
+        secret.clone(),
+        &node_b,
     ).await.unwrap();
 
     // Index both sides BEFORE connecting so gossipsub doesn't cause cross-contamination.
-    bucket_a.reindex_all().await;
-    _bucket_b.reindex_all().await;
+    folder_a.force_reindex().await;
+    folder_b.force_reindex().await;
 
     // Wait for A's indexer to complete and for B's watcher to pick up its file.
     // The watcher+debounce auto-indexes the file (500ms debounce + indexer time).
@@ -287,8 +276,8 @@ async fn conflict_copy_created_on_concurrent_edit() {
     .expect("nodes must authenticate within 10s");
 
     // Trigger explicit reindex on both to ensure HaveMeta is published post-connection.
-    bucket_a.reindex_all().await;
-    _bucket_b.reindex_all().await;
+    folder_a.force_reindex().await;
+    folder_b.force_reindex().await;
 
     // Wait for a conflict copy to appear in Node B's directory.
     // a_version (T_A < T_B) arrives at B whose local head is b_version (T_B) → Conflict.

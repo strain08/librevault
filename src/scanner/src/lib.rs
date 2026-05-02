@@ -7,6 +7,7 @@ pub mod archive;
 pub mod bucket_state_store;
 pub mod assembler;
 pub mod bucket;
+pub mod folder_engine;
 pub mod chunk_batch_flusher;
 pub mod downloader;
 pub mod conflict;

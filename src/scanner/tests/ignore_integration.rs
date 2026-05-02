@@ -3,7 +3,7 @@ use std::time::Duration;
 use tempfile::TempDir;
 use tokio::time::sleep;
 
-use scanner::bucket::{spawn_bucket, BucketConfig};
+use scanner::bucket::{spawn_bucket_simple, BucketConfig};
 use scanner::indexer::preset::IndexerPreset;
 use scanner::archive::ArchivePolicy;
 use librevault_core::path::PointerPath;
@@ -26,7 +26,7 @@ async fn test_ignore_integration() {
         indexer_preset: IndexerPreset::Speed,
     };
     
-    let handle = spawn_bucket(root.clone(), config, None, None).await.unwrap();
+    let handle = spawn_bucket_simple(root.clone(), config, None, None).await.unwrap();
     
     // 2. Trigger ReindexAll
     handle.reindex_all().await;

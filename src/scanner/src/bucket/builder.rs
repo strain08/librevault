@@ -24,7 +24,7 @@ use crate::conflict::ConflictDetector;
 use crate::datastream_storage::DataStreamStorage;
 use crate::directory_watcher::{WatcherChange, spawn_directory_watcher};
 use crate::chunk_batch_flusher::spawn_chunk_batch_flusher;
-use crate::downloader::spawn_downloader;
+use crate::downloader::{DownloaderEvent, DownloaderHandle, spawn_downloader};
 use crate::indexer::IndexingEvent;
 use crate::indexer::bucket::spawn_bucket_indexer;
 use crate::indexer::pool::IndexerPool;
@@ -36,19 +36,33 @@ use crate::snapshot_storage::SnapshotStorage;
 
 use super::{BucketCmd, BucketConfig, BucketContext, BucketHandle, BucketState};
 
+/// Resources produced by `spawn_bucket` that the `FolderEngine` needs to
+/// register with the P2P layer and wire the downloader command channel.
+pub(crate) struct BucketP2PResources {
+    pub(crate) dss: Arc<DataStreamStorage>,
+    pub(crate) uploader_store: Arc<dyn ChunkProvider>,
+    pub(crate) enc_storage: Option<Arc<EncStorage>>,
+    pub(crate) meta_store: Option<Arc<SignedMetaStorage>>,
+    pub(crate) downloader: DownloaderHandle,
+}
+
 /// Initialize all per-bucket stores and spawn the bucket task.
 ///
 /// Opens isolated RocksDB and SQLite stores inside `<root>/.librevault/`,
 /// runs any pending migrations, then wires up the watcher and indexer pipeline.
 ///
-/// Returns a [`BucketHandle`] for sending commands.  The task runs until the
-/// handle is dropped (channel closed).
+/// Returns a `(BucketHandle, Option<BucketP2PResources>)`.
+/// `BucketP2PResources` is `Some` when a secret and P2P channel are provided;
+/// the caller (`spawn_folder_engine`) uses it to register with the P2P layer.
+///
+/// The simpler `spawn_bucket_simple` wrapper is provided for callers that do not
+/// need P2P (e.g. `make-snapshot`).
 pub async fn spawn_bucket(
     root: PathBuf,
     config: BucketConfig,
     p2p_cmd_tx: Option<mpsc::Sender<P2PCmd>>,
     secret: Option<Secret>,
-) -> Result<BucketHandle> {
+) -> Result<(BucketHandle, Option<BucketP2PResources>)> {
     let pool = Arc::new(IndexerPool::new(config.indexer_preset));
 
     let meta_dir = root.join(".librevault");
@@ -144,7 +158,7 @@ pub async fn spawn_bucket(
         .as_ref()
         .map(|_| Arc::new(SignedMetaStorage::new(db.clone())));
 
-    let downloader = match (p2p_cmd_tx.as_ref(), secret.as_ref(), folder_id.as_ref(), enc_storage.as_ref()) {
+    let (downloader_tx_for_ctx, p2p_resources) = match (p2p_cmd_tx.as_ref(), secret.as_ref(), folder_id.as_ref(), enc_storage.as_ref()) {
         (Some(p2p_tx), Some(sec), Some(fid), Some(enc)) => {
             let mut secrets = HashMap::new();
             secrets.insert(fid.clone(), sec.clone());
@@ -153,46 +167,43 @@ pub async fn spawn_bucket(
                 db.clone(),
                 memory_storage.clone(),
             );
+            // Assembly relay: DownloaderEvent → BucketCmd::AssembleNow
+            let (event_tx, mut event_rx) = mpsc::channel::<DownloaderEvent>(64);
+            let relay_cmd_tx = cmd_tx.clone();
+            tokio::spawn(async move {
+                while let Some(ev) = event_rx.recv().await {
+                    match ev {
+                        DownloaderEvent::AssemblyReady { meta } => {
+                            let _ = relay_cmd_tx.send(BucketCmd::AssembleNow { meta }).await;
+                        }
+                    }
+                }
+            });
+            let uploader_store: Arc<dyn ChunkProvider> = Arc::new(ChainStorage::new(vec![
+                Arc::clone(enc) as Arc<dyn ChunkProvider>,
+                Arc::new(OpenStorage::new(ms.clone(), dss.clone())),
+            ]));
             let dl = spawn_downloader(
                 db.clone(),
                 memory_storage.clone(),
                 enc_storage.clone(),
                 Some(flusher.tx),
-                cmd_tx.clone(),
+                event_tx,
                 p2p_tx.clone(),
                 secrets,
             );
-            // Register the downloader's channel and uploader stores with the P2P layer.
-            let _ = p2p_tx.try_send(P2PCmd::RegisterDownloader {
-                folder_id: fid.clone(),
-                tx: dl.cmd_tx.clone(),
-            });
-
-            let uploader_store = Arc::new(ChainStorage::new(vec![
-                Arc::clone(enc) as Arc<dyn ChunkProvider>,
-                Arc::new(OpenStorage::new(ms.clone(), dss.clone())),
-            ]));
-            let _ = p2p_tx.try_send(P2PCmd::RegisterUploader {
-                folder_id: fid.clone(),
+            // BucketContext only needs the sender (not the full handle).
+            let dl_tx = dl.cmd_tx();
+            let resources = BucketP2PResources {
                 dss: dss.clone(),
-                chunk_store: uploader_store,
+                uploader_store,
                 enc_storage: enc_storage.clone(),
-            });
-            // Register the bucket cmd channel for MetaReply forwarding.
-            let _ = p2p_tx.try_send(P2PCmd::RegisterBucket {
-                folder_id: fid.clone(),
-                tx: cmd_tx.clone(),
-            });
-            // Register the SignedMetaStorage so the P2P layer can serve MetaRequests.
-            if let Some(ms_arc) = &meta_store {
-                let _ = p2p_tx.try_send(P2PCmd::RegisterMetaStore {
-                    folder_id: fid.clone(),
-                    store: Arc::clone(ms_arc),
-                });
-            }
-            Some(dl)
+                meta_store: meta_store.clone(),
+                downloader: dl,
+            };
+            (Some(dl_tx), Some(resources))
         }
-        _ => None,
+        _ => (None, None),
     };
 
     let ctx = BucketContext {
@@ -209,7 +220,7 @@ pub async fn spawn_bucket(
         detector,
         _watcher: watcher,
         watcher_rx,
-        downloader,
+        downloader_tx: downloader_tx_for_ctx,
         secret,
         folder_id,
         p2p_cmd_tx,
@@ -217,6 +228,10 @@ pub async fn spawn_bucket(
         enc_storage,
         cmd_tx: cmd_tx.clone(),
     };
+    debug_assert!(
+        ctx.secret.is_some() || ctx.enc_storage.is_none(),
+        "enc_storage present without secret"
+    );
 
     let state = BucketState::new(ignorer, persisted_last_snapshot_ref);
 
@@ -227,5 +242,16 @@ pub async fn spawn_bucket(
 
     let handle = BucketHandle { cmd_tx };
     handle.reindex_all().await;
+    Ok((handle, p2p_resources))
+}
+
+/// Simplified wrapper for callers that do not need P2P resources (e.g. `make-snapshot`).
+pub async fn spawn_bucket_simple(
+    root: PathBuf,
+    config: BucketConfig,
+    p2p_cmd_tx: Option<mpsc::Sender<P2PCmd>>,
+    secret: Option<Secret>,
+) -> Result<BucketHandle> {
+    let (handle, _) = spawn_bucket(root, config, p2p_cmd_tx, secret).await?;
     Ok(handle)
 }

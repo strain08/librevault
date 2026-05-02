@@ -18,11 +18,10 @@ use librevault_core::encryption::EncryptedDataExt;
 use librevault_core::indexer::reference::ReferenceExt;
 use librevault_core::chunk::ChunkSink;
 
+use crate::folder_engine::FolderCmd;
 use crate::p2p::behaviour::NodeBehaviour;
 use crate::p2p::SwarmState;
 use crate::p2p::P2PCmd;
-use crate::downloader::DownloaderCmd;
-use crate::bucket::BucketCmd;
 use crate::signed_meta_storage::{path_id_of, revision_of};
 
 // ── Handlers ──────────────────────────────────────────────────────────────────
@@ -73,16 +72,14 @@ pub(crate) fn handle_event(
                         block_reply.chunks.len(),
                     );
                     if let Some(fs) = state.folders.get(&folder_id) {
-                        if let Some(tx) = &fs.downloader_tx {
-                            for chunk in block_reply.chunks {
-                                let _ = tx.try_send(DownloaderCmd::BlockReceived {
-                                    folder_id: folder_id.clone(),
-                                    peer_id: peer,
-                                    ct_hash: chunk.ct_hash,
-                                    data: chunk.data,
-                                });
-                            }
-                        }
+                        let chunks = block_reply.chunks.into_iter()
+                            .map(|c| (c.ct_hash, c.data))
+                            .collect();
+                        let _ = fs.folder_tx.try_send(FolderCmd::BlocksReceived {
+                            folder_id: folder_id.clone(),
+                            peer,
+                            chunks,
+                        });
                     }
                 }
                 Some(sync_request::Request::Choke(_)) => {
@@ -148,16 +145,12 @@ pub(crate) fn handle_event(
 
         request_response::Event::OutboundFailure { peer, request_id, error, .. } => {
             warn!("Sync send failure to {peer}: {error}");
-            if let Some((fail_peer, folder_id, ct_hashes)) = state.pending_block_reqs.remove(&request_id) {
+            if let Some((_fail_peer, folder_id, ct_hashes)) = state.pending_block_reqs.remove(&request_id) {
                 if let Some(fs) = state.folders.get(&folder_id) {
-                    if let Some(tx) = &fs.downloader_tx {
-                        for ct_hash in ct_hashes {
-                            let _ = tx.try_send(DownloaderCmd::BlockFailed {
-                                peer_id: fail_peer,
-                                ct_hash,
-                            });
-                        }
-                    }
+                    let _ = fs.folder_tx.try_send(FolderCmd::BlocksFailed {
+                        peer,
+                        ct_hashes,
+                    });
                 }
             }
         }
@@ -398,50 +391,44 @@ pub(crate) fn on_meta_reply(
         }
     }
 
-    // Notify the downloader that the sender has these chunks (from the DataStream).
-    if let Some(downloader_tx) = &folder.downloader_tx {
-        if let Some(ds) = &meta_reply.datastream {
-            for chunk_refh in &ds.chunk_md {
-                // Resolve ct_hash from the DSS (just stored above).
-                let ct_hash = if let Some(dss) = &folder.dss {
-                    dss.get_chunk_md(chunk_refh)
-                        .and_then(|cm| cm.chunk)
-                        .map(|c| c.multihash)
-                } else {
-                    None
-                };
-                if let Some(ct) = ct_hash {
-                    let _ = downloader_tx.try_send(DownloaderCmd::PeerHasChunk {
-                        folder_id: folder_id.to_vec(),
-                        peer_id: peer,
-                        ct_hash: ct,
-                    });
-                }
+    // Notify the folder engine about peer chunk availability (from the DataStream).
+    if let Some(ds) = &meta_reply.datastream {
+        for chunk_refh in &ds.chunk_md {
+            let ct_hash = if let Some(dss) = &folder.dss {
+                dss.get_chunk_md(chunk_refh)
+                    .and_then(|cm| cm.chunk)
+                    .map(|c| c.multihash)
+            } else {
+                None
+            };
+            if let Some(ct) = ct_hash {
+                let _ = folder.folder_tx.try_send(FolderCmd::PeerHasChunk {
+                    folder_id: folder_id.to_vec(),
+                    peer,
+                    ct_hash: ct,
+                });
             }
         }
     }
 
-    if let Some(tx) = &folder.bucket_cmd_tx {
-        let _ = tx.try_send(BucketCmd::ApplyRemoteMeta {
-            meta,
-            all_peers_lwt_capable: folder.all_peers_lwt_capable(),
-            remote_device_name: "TODO".to_string(),
-            remote_short_peer_id: peer.to_string()[..7].to_string(),
-        });
-    }
+    let _ = folder.folder_tx.try_send(FolderCmd::MetaReceived {
+        peer,
+        meta,
+        all_peers_lwt_capable: folder.all_peers_lwt_capable(),
+        remote_device_name: "TODO".to_string(),
+        remote_short_peer_id: peer.to_string()[..7].to_string(),
+    });
 }
 
 pub(crate) fn on_choke_signal(state: &mut SwarmState, peer: PeerId, folder_id: &[u8], choked: bool) {
     if let Some(folder) = state.folders.get_mut(folder_id) {
         if let Some(cs) = folder.peer_choke.get_mut(&peer) {
             cs.peer_choking = choked;
-            if let Some(tx) = &folder.downloader_tx {
-                let _ = if choked {
-                    tx.try_send(DownloaderCmd::PeerChoked { peer_id: peer })
-                } else {
-                    tx.try_send(DownloaderCmd::PeerUnchoked { peer_id: peer })
-                };
-            }
+            let _ = if choked {
+                folder.folder_tx.try_send(FolderCmd::PeerChoked { peer })
+            } else {
+                folder.folder_tx.try_send(FolderCmd::PeerUnchoked { peer })
+            };
         }
     }
 }

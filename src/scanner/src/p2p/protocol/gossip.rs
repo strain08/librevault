@@ -8,9 +8,9 @@ use librevault_core::proto::{
 };
 use librevault_core::secret::Secret;
 
+use crate::folder_engine::FolderCmd;
 use crate::p2p::behaviour::NodeBehaviour;
 use crate::p2p::SwarmState;
-use crate::downloader::DownloaderCmd;
 
 // ── Gossipsub topic helpers ───────────────────────────────────────────────────
 
@@ -117,13 +117,11 @@ fn on_message(
                 hex::encode(&hc.ct_hash),
             );
             if let Some(fs) = state.folders.get(&folder_id) {
-                if let Some(tx) = &fs.downloader_tx {
-                    let _ = tx.try_send(DownloaderCmd::PeerHasChunk {
-                        folder_id,
-                        peer_id: source,
-                        ct_hash: hc.ct_hash,
-                    });
-                }
+                let _ = fs.folder_tx.try_send(FolderCmd::PeerHasChunk {
+                    folder_id,
+                    peer: source,
+                    ct_hash: hc.ct_hash,
+                });
             }
         }
         None => {

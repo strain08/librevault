@@ -487,7 +487,7 @@ pub(super) async fn request_or_assemble(ctx: &BucketContext, meta: ObjectMetadat
 
     match &meta.content {
         Some(Content::StreamRef(stream_ref)) => {
-            if let Some(dl) = &ctx.downloader {
+            if let Some(dl) = ctx.downloader_tx.as_ref() {
                 let ds: librevault_core::proto::DataStream = match ctx.dss.get_entity(stream_ref) {
                     Some(d) => d,
                     None => {
@@ -518,7 +518,7 @@ pub(super) async fn request_or_assemble(ctx: &BucketContext, meta: ObjectMetadat
                 }
 
                 let folder_id = ctx.folder_id.clone().unwrap_or_default();
-                let _ = dl.cmd_tx.try_send(DownloaderCmd::NeedChunks {
+                let _ = dl.try_send(DownloaderCmd::NeedChunks {
                     folder_id,
                     meta,
                     chunk_mds: chunk_md_pairs,

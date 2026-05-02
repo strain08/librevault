@@ -127,13 +127,12 @@ fn on_handshake_request(
         return;
     }
 
-    folder.peer_caps.insert(peer, request.capabilities);
-    folder.authenticated_peers.insert(peer);
-    folder.peer_choke.entry(peer).or_default();
+    let caps = request.capabilities;
+    folder.add_authenticated_peer(peer, caps);
     info!(
         "Peer {peer} admitted to folder {} (responder) caps={:#x}",
         hex::encode(&request.folder_id),
-        request.capabilities
+        caps,
     );
 
     send_direct_have_meta_to_peer(swarm, state, &request.folder_id, &peer);
@@ -170,13 +169,12 @@ fn on_handshake_response(
     }
 
     let folder_id = response.folder_id.clone();
-    folder.peer_caps.insert(peer, response.capabilities);
-    folder.authenticated_peers.insert(peer);
-    folder.peer_choke.entry(peer).or_default();
+    let caps = response.capabilities;
+    folder.add_authenticated_peer(peer, caps);
     info!(
         "Peer {peer} admitted to folder {} (initiator) caps={:#x}",
         hex::encode(&folder_id),
-        response.capabilities
+        caps,
     );
 
     send_direct_have_meta_to_peer(swarm, state, &folder_id, &peer);

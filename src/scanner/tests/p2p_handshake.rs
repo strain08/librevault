@@ -8,18 +8,27 @@ use std::time::Duration;
 
 use librevault_core::secret::Secret;
 use scanner::p2p::{FolderConfig, P2PHandle, spawn_p2p};
+use scanner::folder_engine::FolderCmd;
 use libp2p_identity::Keypair;
+use tokio::sync::mpsc;
 use tokio::time::{sleep, timeout};
 
-fn make_node(secret: &Secret) -> P2PHandle {
+async fn make_node(secret: &Secret) -> P2PHandle {
     let keypair = Keypair::generate_ed25519();
-    spawn_p2p(keypair, vec![FolderConfig {
-        root_path: Default::default(),
+    let node = spawn_p2p(keypair);
+    
+    let (tx, _) = mpsc::channel::<FolderCmd>(16);
+    node.register_folder(FolderConfig {
+        folder_id: secret.get_id(),
         secret: secret.clone(),
-        meta_store: None,
+        folder_tx: tx,
         dss: None,
         chunk_store: None,
-    }])
+        enc_storage: None,
+        meta_store: None,
+    }).await;
+    
+    node
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -27,8 +36,8 @@ async fn two_nodes_complete_handshake() {
     let secret = Secret::random();
     let folder_id = secret.get_id();
 
-    let node_a = make_node(&secret);
-    let node_b = make_node(&secret);
+    let node_a = make_node(&secret).await;
+    let node_b = make_node(&secret).await;
 
     // Wait until node_a has at least one IPv4 listen address.
     let addr_a = timeout(Duration::from_secs(5), async {
@@ -80,8 +89,8 @@ async fn wrong_secret_is_rejected() {
     let secret_b = Secret::random(); // different secret
     let folder_id_a = secret_a.get_id();
 
-    let node_a = make_node(&secret_a);
-    let node_b = make_node(&secret_b);
+    let node_a = make_node(&secret_a).await;
+    let node_b = make_node(&secret_b).await;
 
     let addr_a = timeout(Duration::from_secs(5), async {
         loop {

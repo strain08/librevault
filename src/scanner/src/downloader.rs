@@ -43,7 +43,6 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tracing::{debug, warn};
 
-use crate::bucket::BucketCmd;
 use crate::chunk_batch_flusher::{FlusherCmd, PendingWrite};
 use crate::chunkstorage::enc::EncStorage;
 use crate::chunkstorage::memory::MemoryStorage;
@@ -54,6 +53,15 @@ const WINDOW_SIZE: usize = 8;
 const BATCH_SIZE: usize = 500;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const TIMEOUT_TICK: Duration = Duration::from_secs(5);
+
+// ── Events emitted upward to FolderEngine ────────────────────────────────────
+
+/// Events the Downloader sends to its parent (FolderEngine).
+/// Replaces the old `bucket_cmd_tx` upward sender (Step 5).
+pub enum DownloaderEvent {
+    /// All chunks for `meta` are ready — trigger assembly.
+    AssemblyReady { meta: librevault_core::proto::ObjectMetadata },
+}
 
 // ── Public types ──────────────────────────────────────────────────────────────
 
@@ -98,7 +106,13 @@ pub enum DownloaderCmd {
 /// Public handle to the Downloader task.
 pub struct DownloaderHandle {
     _task: JoinHandle<()>,
-    pub cmd_tx: mpsc::Sender<DownloaderCmd>,
+    cmd_tx: mpsc::Sender<DownloaderCmd>,
+}
+
+impl DownloaderHandle {
+    pub fn cmd_tx(&self) -> mpsc::Sender<DownloaderCmd> {
+        self.cmd_tx.clone()
+    }
 }
 
 /// Spawn the Downloader task for a single folder.
@@ -109,7 +123,8 @@ pub struct DownloaderHandle {
 /// - `flusher_tx` — sender to the [`ChunkBatchFlusher`] task; chunks are forwarded
 ///   here after receipt for batched RocksDB persistence.  `None` when no symmetric
 ///   key is available (Verifier-only secret).
-/// - `bucket_cmd_tx` — used to send `BucketCmd::AssembleNow` when a file completes.
+/// - `event_tx` — emits [`DownloaderEvent`] upward to the parent `FolderEngine`,
+///   replacing the former upward `BucketCmd::AssembleNow` sender (Step 5).
 /// - `p2p_cmd_tx` — used to send `P2PCmd::SendBlockRequest` to the P2P swarm.
 /// - `secrets` — map of `folder_id → Secret` for decryption.
 pub fn spawn_downloader(
@@ -117,7 +132,7 @@ pub fn spawn_downloader(
     memory_storage: Arc<MemoryStorage>,
     enc_storage: Option<Arc<EncStorage>>,
     flusher_tx: Option<mpsc::Sender<FlusherCmd>>,
-    bucket_cmd_tx: mpsc::Sender<BucketCmd>,
+    event_tx: mpsc::Sender<DownloaderEvent>,
     p2p_cmd_tx: mpsc::Sender<P2PCmd>,
     secrets: HashMap<Vec<u8>, Secret>,
 ) -> DownloaderHandle {
@@ -136,7 +151,7 @@ pub fn spawn_downloader(
         memory_storage,
         enc_storage,
         flusher_tx,
-        bucket_cmd_tx,
+        event_tx,
         p2p_cmd_tx,
         secrets,
         window_size: WINDOW_SIZE,
@@ -180,7 +195,7 @@ struct DownloaderState {
     memory_storage: Arc<MemoryStorage>,
     enc_storage: Option<Arc<EncStorage>>,  // read-only: restart resume pre-check
     flusher_tx: Option<mpsc::Sender<FlusherCmd>>,
-    bucket_cmd_tx: mpsc::Sender<BucketCmd>,
+    event_tx: mpsc::Sender<DownloaderEvent>,  // upward channel to FolderEngine (Step 5)
     p2p_cmd_tx: mpsc::Sender<P2PCmd>,
     secrets: HashMap<Vec<u8>, Secret>,
     window_size: usize,
@@ -297,7 +312,7 @@ impl DownloaderState {
             for ct in &ct_hashes {
                 self.needed_chunks.remove(ct);
             }
-            let _ = self.bucket_cmd_tx.try_send(BucketCmd::AssembleNow { meta });
+            let _ = self.event_tx.try_send(DownloaderEvent::AssemblyReady { meta });
             return;
         }
 
@@ -467,7 +482,7 @@ impl DownloaderState {
                     hex::encode(&progress.meta.path),
                     hex::encode(&progress.folder_id),
                 );
-                let _ = self.bucket_cmd_tx.try_send(BucketCmd::AssembleNow { meta: progress.meta });
+                let _ = self.event_tx.try_send(DownloaderEvent::AssemblyReady { meta: progress.meta });
             }
         }
 

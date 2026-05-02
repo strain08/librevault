@@ -35,7 +35,7 @@ use rocksdb::{DBCompressionType, Options, DB};
 use scanner::bucket::BucketCmd;
 use scanner::chunkstorage::memory::MemoryStorage;
 use scanner::chunk_batch_flusher::spawn_chunk_batch_flusher;
-use scanner::downloader::{DownloaderCmd, spawn_downloader};
+use scanner::downloader::{DownloaderCmd, spawn_downloader, DownloaderEvent};
 use scanner::p2p::P2PCmd;
 use tempfile::TempDir;
 use tokio::sync::mpsc;
@@ -87,13 +87,13 @@ async fn downloader_decrypt_and_store_chunk() {
     let dir = TempDir::new().unwrap();
     let db = open_tmp_db(&dir);
 
-    let (bucket_tx, mut bucket_rx) = mpsc::channel::<BucketCmd>(16);
+    let (event_tx, mut event_rx) = mpsc::channel::<DownloaderEvent>(16);
     let (p2p_tx, mut p2p_rx) = mpsc::channel::<P2PCmd>(16);
 
     let mut secrets = HashMap::new();
     secrets.insert(folder_id.clone(), secret.clone());
 
-    let dl = spawn_downloader(db, Arc::clone(&mem), None, None, bucket_tx, p2p_tx, secrets);
+    let dl = spawn_downloader(db, Arc::clone(&mem), None, None, event_tx, p2p_tx, secrets);
 
     // Tell the downloader we need this chunk.
     let meta = ObjectMetadata {
@@ -102,7 +102,7 @@ async fn downloader_decrypt_and_store_chunk() {
         content: Some(Content::StreamRef(ReferenceHash { multihash: vec![1, 2, 3] })),
         ..Default::default()
     };
-    dl.cmd_tx
+    dl.cmd_tx()
         .send(DownloaderCmd::NeedChunks {
             folder_id: folder_id.clone(),
             meta: meta.clone(),
@@ -112,7 +112,7 @@ async fn downloader_decrypt_and_store_chunk() {
         .unwrap();
 
     // Announce chunk availability from a peer.
-    dl.cmd_tx
+    dl.cmd_tx()
         .send(DownloaderCmd::PeerHasChunk {
             folder_id: folder_id.clone(),
             peer_id,
@@ -134,7 +134,7 @@ async fn downloader_decrypt_and_store_chunk() {
     assert_eq!(req_ct_hash, ct_hash, "BlockRequest must target the correct ct_hash");
 
     // Deliver the block reply (raw ciphertext from peer).
-    dl.cmd_tx
+    dl.cmd_tx()
         .send(DownloaderCmd::BlockReceived {
             folder_id: folder_id.clone(),
             peer_id,
@@ -144,15 +144,15 @@ async fn downloader_decrypt_and_store_chunk() {
         .await
         .unwrap();
 
-    // Expect AssembleNow on the bucket channel.
-    let assemble_cmd = timeout(Duration::from_secs(3), bucket_rx.recv())
+    // Expect AssemblyReady on the event channel.
+    let event = timeout(Duration::from_secs(3), event_rx.recv())
         .await
-        .expect("AssembleNow must arrive within 3s")
-        .expect("bucket channel must not close");
+        .expect("AssemblyReady must arrive within 3s")
+        .expect("event channel must not close");
 
     assert!(
-        matches!(assemble_cmd, BucketCmd::AssembleNow { .. }),
-        "Bucket must receive AssembleNow"
+        matches!(event, DownloaderEvent::AssemblyReady { .. }),
+        "Downloader must emit AssemblyReady"
     );
 
     // Verify the plaintext is now in MemoryStorage.
@@ -188,14 +188,14 @@ async fn downloader_persists_to_enc_storage() {
     let enc_db = Arc::new(DB::open(&enc_opts, &enc_db_path).unwrap());
     let enc = Arc::new(scanner::chunkstorage::enc::EncStorage::new(enc_db, secret.clone()));
 
-    let (bucket_tx, mut bucket_rx) = mpsc::channel::<BucketCmd>(16);
+    let (event_tx, mut event_rx) = mpsc::channel::<DownloaderEvent>(16);
     let (p2p_tx, _p2p_rx) = mpsc::channel::<P2PCmd>(16);
 
     let mut secrets = HashMap::new();
     secrets.insert(folder_id.clone(), secret.clone());
 
     let flusher = spawn_chunk_batch_flusher(Arc::clone(&enc), db.clone(), Arc::clone(&mem));
-    let dl = spawn_downloader(db, Arc::clone(&mem), Some(Arc::clone(&enc)), Some(flusher.tx), bucket_tx, p2p_tx, secrets);
+    let dl = spawn_downloader(db, Arc::clone(&mem), Some(Arc::clone(&enc)), Some(flusher.tx), event_tx, p2p_tx, secrets);
 
     // 1. Request chunk
     let meta = ObjectMetadata {
@@ -204,7 +204,7 @@ async fn downloader_persists_to_enc_storage() {
         content: Some(Content::StreamRef(ReferenceHash { multihash: vec![7, 7, 7] })),
         ..Default::default()
     };
-    dl.cmd_tx
+    dl.cmd_tx()
         .send(DownloaderCmd::NeedChunks {
             folder_id: folder_id.clone(),
             meta,
@@ -214,7 +214,7 @@ async fn downloader_persists_to_enc_storage() {
         .unwrap();
 
     // 2. Peer has chunk
-    dl.cmd_tx
+    dl.cmd_tx()
         .send(DownloaderCmd::PeerHasChunk {
             folder_id: folder_id.clone(),
             peer_id,
@@ -224,7 +224,7 @@ async fn downloader_persists_to_enc_storage() {
         .unwrap();
 
     // 3. Receive block
-    dl.cmd_tx
+    dl.cmd_tx()
         .send(DownloaderCmd::BlockReceived {
             folder_id: folder_id.clone(),
             peer_id,
@@ -234,8 +234,8 @@ async fn downloader_persists_to_enc_storage() {
         .await
         .unwrap();
 
-    // 4. Expect AssembleNow
-    let _ = timeout(Duration::from_secs(3), bucket_rx.recv()).await.unwrap();
+    // 4. Expect AssemblyReady
+    let _ = timeout(Duration::from_secs(3), event_rx.recv()).await.unwrap();
 
     // 5. Wait for the batch flusher to commit writes (flush interval is 50ms).
     sleep(Duration::from_millis(200)).await;
@@ -263,13 +263,13 @@ async fn downloader_rejects_corrupt_ciphertext() {
     let dir = TempDir::new().unwrap();
     let db = open_tmp_db(&dir);
 
-    let (bucket_tx, _bucket_rx) = mpsc::channel::<BucketCmd>(16);
+    let (event_tx, _event_rx) = mpsc::channel::<DownloaderEvent>(16);
     let (p2p_tx, mut p2p_rx) = mpsc::channel::<P2PCmd>(64);
 
     let mut secrets = HashMap::new();
     secrets.insert(folder_id.clone(), secret.clone());
 
-    let dl = spawn_downloader(db, Arc::clone(&mem), None, None, bucket_tx, p2p_tx, secrets);
+    let dl = spawn_downloader(db, Arc::clone(&mem), None, None, event_tx, p2p_tx, secrets);
 
     let meta = ObjectMetadata {
         r#type: ObjectType::File as i32,
@@ -277,7 +277,7 @@ async fn downloader_rejects_corrupt_ciphertext() {
         content: Some(Content::StreamRef(ReferenceHash { multihash: vec![9] })),
         ..Default::default()
     };
-    dl.cmd_tx
+    dl.cmd_tx()
         .send(DownloaderCmd::NeedChunks {
             folder_id: folder_id.clone(),
             meta,
@@ -285,7 +285,7 @@ async fn downloader_rejects_corrupt_ciphertext() {
         })
         .await
         .unwrap();
-    dl.cmd_tx
+    dl.cmd_tx()
         .send(DownloaderCmd::PeerHasChunk {
             folder_id: folder_id.clone(),
             peer_id,
@@ -301,7 +301,7 @@ async fn downloader_rejects_corrupt_ciphertext() {
         .unwrap();
 
     // Deliver corrupted data (wrong bytes).
-    dl.cmd_tx
+    dl.cmd_tx()
         .send(DownloaderCmd::BlockReceived {
             folder_id: folder_id.clone(),
             peer_id,
@@ -344,13 +344,13 @@ async fn downloader_schedules_rarer_chunk_first() {
     let dir = TempDir::new().unwrap();
     let db = open_tmp_db(&dir);
 
-    let (bucket_tx, _bucket_rx) = mpsc::channel::<BucketCmd>(4);
+    let (event_tx, _event_rx) = mpsc::channel::<DownloaderEvent>(4);
     let (p2p_tx, mut p2p_rx) = mpsc::channel::<P2PCmd>(64);
 
     let mut secrets = HashMap::new();
     secrets.insert(folder_id.clone(), secret.clone());
 
-    let dl = spawn_downloader(db, Arc::clone(&mem), None, None, bucket_tx, p2p_tx, secrets);
+    let dl = spawn_downloader(db, Arc::clone(&mem), None, None, event_tx, p2p_tx, secrets);
 
     // Register two needed chunks.
     let meta = ObjectMetadata {
@@ -359,7 +359,7 @@ async fn downloader_schedules_rarer_chunk_first() {
         content: Some(Content::StreamRef(ReferenceHash { multihash: vec![0x42] })),
         ..Default::default()
     };
-    dl.cmd_tx
+    dl.cmd_tx()
         .send(DownloaderCmd::NeedChunks {
             folder_id: folder_id.clone(),
             meta,
@@ -369,7 +369,7 @@ async fn downloader_schedules_rarer_chunk_first() {
         .unwrap();
 
     // ct1 available from only peer_a (rare).
-    dl.cmd_tx
+    dl.cmd_tx()
         .send(DownloaderCmd::PeerHasChunk {
             folder_id: folder_id.clone(),
             peer_id: peer_a,
@@ -378,7 +378,7 @@ async fn downloader_schedules_rarer_chunk_first() {
         .await
         .unwrap();
     // ct2 available from both peers (common).
-    dl.cmd_tx
+    dl.cmd_tx()
         .send(DownloaderCmd::PeerHasChunk {
             folder_id: folder_id.clone(),
             peer_id: peer_a,
@@ -386,7 +386,7 @@ async fn downloader_schedules_rarer_chunk_first() {
         })
         .await
         .unwrap();
-    dl.cmd_tx
+    dl.cmd_tx()
         .send(DownloaderCmd::PeerHasChunk {
             folder_id: folder_id.clone(),
             peer_id: peer_b,

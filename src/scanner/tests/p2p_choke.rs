@@ -35,7 +35,8 @@ use librevault_core::proto::{ChunkMetadata, ObjectMetadata, ReferenceHash};
 use librevault_core::secret::Secret;
 use rocksdb::{DBCompressionType, Options, DB};
 use scanner::chunkstorage::memory::MemoryStorage;
-use scanner::downloader::{DownloaderCmd, spawn_downloader};
+use scanner::downloader::{DownloaderCmd, spawn_downloader, DownloaderEvent};
+use scanner::folder_engine::FolderCmd;
 use scanner::p2p::{FolderConfig, P2PCmd, spawn_p2p};
 use tempfile::TempDir;
 use tokio::sync::mpsc;
@@ -102,25 +103,25 @@ async fn downloader_choke_requeues_inflight() {
 
     let dir = TempDir::new().unwrap();
     let mem = Arc::new(MemoryStorage::with_default_budget());
-    let (bucket_tx, _bucket_rx) = mpsc::channel(16);
+    let (event_tx, _event_rx) = mpsc::channel::<DownloaderEvent>(16);
     let (p2p_tx, mut p2p_rx) = mpsc::channel::<P2PCmd>(64);
 
     let mut secrets = HashMap::new();
     secrets.insert(folder_id.clone(), secret);
-    let dl = spawn_downloader(open_tmp_db(&dir), mem, None, None, bucket_tx, p2p_tx, secrets);
+    let dl = spawn_downloader(open_tmp_db(&dir), mem, None, None, event_tx, p2p_tx, secrets);
 
     let peer_a = PeerId::random();
     let peer_b = PeerId::random();
 
     // Register need.
-    dl.cmd_tx.send(DownloaderCmd::NeedChunks {
+    dl.cmd_tx().send(DownloaderCmd::NeedChunks {
         folder_id: folder_id.clone(),
         meta,
         chunk_mds: vec![(ct_hash.clone(), cm)],
     }).await.unwrap();
 
     // Peer A announces the chunk → SendBlockRequest to A.
-    dl.cmd_tx.send(DownloaderCmd::PeerHasChunk {
+    dl.cmd_tx().send(DownloaderCmd::PeerHasChunk {
         folder_id: folder_id.clone(),
         peer_id: peer_a,
         ct_hash: ct_hash.clone(),
@@ -137,10 +138,10 @@ async fn downloader_choke_requeues_inflight() {
     }
 
     // Now peer A chokes us — in-flight chunk re-queued, schedule_next fires.
-    dl.cmd_tx.send(DownloaderCmd::PeerChoked { peer_id: peer_a }).await.unwrap();
+    dl.cmd_tx().send(DownloaderCmd::PeerChoked { peer_id: peer_a }).await.unwrap();
 
     // Peer B announces the same chunk → schedule_next should send to B.
-    dl.cmd_tx.send(DownloaderCmd::PeerHasChunk {
+    dl.cmd_tx().send(DownloaderCmd::PeerHasChunk {
         folder_id: folder_id.clone(),
         peer_id: peer_b,
         ct_hash: ct_hash.clone(),
@@ -183,27 +184,27 @@ async fn downloader_unchoke_resumes_blocked_chunk() {
 
     let dir = TempDir::new().unwrap();
     let mem = Arc::new(MemoryStorage::with_default_budget());
-    let (bucket_tx, _bucket_rx) = mpsc::channel(16);
+    let (event_tx, _event_rx) = mpsc::channel::<DownloaderEvent>(16);
     let (p2p_tx, mut p2p_rx) = mpsc::channel::<P2PCmd>(64);
 
     let mut secrets = HashMap::new();
     secrets.insert(folder_id.clone(), secret);
-    let dl = spawn_downloader(open_tmp_db(&dir), mem, None, None, bucket_tx, p2p_tx, secrets);
+    let dl = spawn_downloader(open_tmp_db(&dir), mem, None, None, event_tx, p2p_tx, secrets);
 
     let peer_a = PeerId::random();
 
     // Register need.
-    dl.cmd_tx.send(DownloaderCmd::NeedChunks {
+    dl.cmd_tx().send(DownloaderCmd::NeedChunks {
         folder_id: folder_id.clone(),
         meta,
         chunk_mds: vec![(ct_hash.clone(), cm)],
     }).await.unwrap();
 
     // Pre-choke peer A before announcing the chunk.
-    dl.cmd_tx.send(DownloaderCmd::PeerChoked { peer_id: peer_a }).await.unwrap();
+    dl.cmd_tx().send(DownloaderCmd::PeerChoked { peer_id: peer_a }).await.unwrap();
 
     // Peer A announces chunk — but is choked, so no request should fire.
-    dl.cmd_tx.send(DownloaderCmd::PeerHasChunk {
+    dl.cmd_tx().send(DownloaderCmd::PeerHasChunk {
         folder_id: folder_id.clone(),
         peer_id: peer_a,
         ct_hash: ct_hash.clone(),
@@ -217,7 +218,7 @@ async fn downloader_unchoke_resumes_blocked_chunk() {
     );
 
     // Unchoke peer A → schedule_next fires → request goes out.
-    dl.cmd_tx.send(DownloaderCmd::PeerUnchoked { peer_id: peer_a }).await.unwrap();
+    dl.cmd_tx().send(DownloaderCmd::PeerUnchoked { peer_id: peer_a }).await.unwrap();
 
     let req = timeout(Duration::from_secs(3), p2p_rx.recv())
         .await.expect("SendBlockRequest must arrive after unchoke").unwrap();
@@ -239,20 +240,32 @@ async fn choke_signal_propagates_to_downloader() {
     let secret = Secret::random();
     let folder_id = secret.get_id();
 
-    let node_a = spawn_p2p(
-        Keypair::generate_ed25519(),
-        vec![FolderConfig { root_path: Default::default(), secret: secret.clone(), meta_store: None, dss: None, chunk_store: None }],
-    );
-    let node_b = spawn_p2p(
-        Keypair::generate_ed25519(),
-        vec![FolderConfig { root_path: Default::default(), secret: secret.clone(), meta_store: None, dss: None, chunk_store: None }],
-    );
+    let node_a = spawn_p2p(Keypair::generate_ed25519());
+    let node_b = spawn_p2p(Keypair::generate_ed25519());
 
-    // Register a fake downloader on Node B so choke signals are forwarded.
-    let (dl_tx, mut dl_rx) = mpsc::channel::<DownloaderCmd>(16);
-    node_b.cmd_tx()
-        .send(P2PCmd::RegisterDownloader { folder_id: folder_id.clone(), tx: dl_tx })
-        .await.unwrap();
+    // Both nodes must register the folder for the handshake to succeed.
+    let (folder_tx_a, _rx_a) = mpsc::channel::<FolderCmd>(8);
+    node_a.register_folder(FolderConfig {
+        folder_id: folder_id.clone(),
+        secret: secret.clone(),
+        folder_tx: folder_tx_a,
+        dss: None,
+        chunk_store: None,
+        enc_storage: None,
+        meta_store: None,
+    }).await;
+
+    // Register a mock folder on Node B so choke signals are forwarded.
+    let (folder_tx, mut folder_rx) = mpsc::channel::<FolderCmd>(16);
+    node_b.register_folder(FolderConfig {
+        folder_id: folder_id.clone(),
+        secret: secret.clone(),
+        folder_tx,
+        dss: None,
+        chunk_store: None,
+        enc_storage: None,
+        meta_store: None,
+    }).await;
 
     // Connect and authenticate.
     let addr_a = wait_for_addr(&node_a).await;
@@ -280,42 +293,53 @@ async fn choke_signal_propagates_to_downloader() {
     // Node A chokes Node B.
     node_a.choke_peer(folder_id.clone(), node_b_peer_id).await;
 
-    // Node B's downloader must receive PeerChoked with Node A's PeerId.
-    let cmd = timeout(Duration::from_secs(5), dl_rx.recv())
+    // Node B's folder must receive PeerChoked with Node A's PeerId.
+    let cmd = timeout(Duration::from_secs(5), folder_rx.recv())
         .await.expect("PeerChoked must arrive within 5s")
-        .expect("downloader channel must not close");
+        .expect("folder channel must not close");
 
     match cmd {
-        DownloaderCmd::PeerChoked { peer_id } => {
+        FolderCmd::PeerChoked { peer } => {
             assert_eq!(
-                peer_id, node_a_peer_id,
+                peer, node_a_peer_id,
                 "PeerChoked must carry Node A's PeerId"
             );
         }
-        _other => panic!("Expected PeerChoked, got a different DownloaderCmd"),
+        _other => panic!("Expected PeerChoked, got a different FolderCmd"),
     }
 }
 
-/// Node A chokes then unchokes Node B; the Downloader channel receives
+/// Node A chokes then unchokes Node B; the Folder channel receives
 /// `PeerChoked` followed by `PeerUnchoked`, both carrying Node A's PeerId.
 #[tokio::test(flavor = "multi_thread")]
 async fn unchoke_signal_propagates_to_downloader() {
     let secret = Secret::random();
     let folder_id = secret.get_id();
 
-    let node_a = spawn_p2p(
-        Keypair::generate_ed25519(),
-        vec![FolderConfig { root_path: Default::default(), secret: secret.clone(), meta_store: None, dss: None, chunk_store: None }],
-    );
-    let node_b = spawn_p2p(
-        Keypair::generate_ed25519(),
-        vec![FolderConfig { root_path: Default::default(), secret: secret.clone(), meta_store: None, dss: None, chunk_store: None }],
-    );
+    let node_a = spawn_p2p(Keypair::generate_ed25519());
+    let node_b = spawn_p2p(Keypair::generate_ed25519());
 
-    let (dl_tx, mut dl_rx) = mpsc::channel::<DownloaderCmd>(16);
-    node_b.cmd_tx()
-        .send(P2PCmd::RegisterDownloader { folder_id: folder_id.clone(), tx: dl_tx })
-        .await.unwrap();
+    let (folder_tx_a, _rx_a) = mpsc::channel::<FolderCmd>(8);
+    node_a.register_folder(FolderConfig {
+        folder_id: folder_id.clone(),
+        secret: secret.clone(),
+        folder_tx: folder_tx_a,
+        dss: None,
+        chunk_store: None,
+        enc_storage: None,
+        meta_store: None,
+    }).await;
+
+    let (folder_tx, mut folder_rx) = mpsc::channel::<FolderCmd>(16);
+    node_b.register_folder(FolderConfig {
+        folder_id: folder_id.clone(),
+        secret: secret.clone(),
+        folder_tx,
+        dss: None,
+        chunk_store: None,
+        enc_storage: None,
+        meta_store: None,
+    }).await;
 
     let addr_a = wait_for_addr(&node_a).await;
     node_b.dial(loopback(addr_a)).await;
@@ -341,20 +365,20 @@ async fn unchoke_signal_propagates_to_downloader() {
     // Choke.
     node_a.choke_peer(folder_id.clone(), node_b_peer_id.clone()).await;
 
-    let choke_cmd = timeout(Duration::from_secs(5), dl_rx.recv())
+    let choke_cmd = timeout(Duration::from_secs(5), folder_rx.recv())
         .await.expect("PeerChoked must arrive").unwrap();
     assert!(
-        matches!(choke_cmd, DownloaderCmd::PeerChoked { peer_id } if peer_id == node_a_peer_id),
+        matches!(choke_cmd, FolderCmd::PeerChoked { peer } if peer == node_a_peer_id),
         "first command must be PeerChoked from Node A"
     );
 
     // Unchoke.
     node_a.unchoke_peer(folder_id.clone(), node_b_peer_id).await;
 
-    let unchoke_cmd = timeout(Duration::from_secs(5), dl_rx.recv())
+    let unchoke_cmd = timeout(Duration::from_secs(5), folder_rx.recv())
         .await.expect("PeerUnchoked must arrive").unwrap();
     assert!(
-        matches!(unchoke_cmd, DownloaderCmd::PeerUnchoked { peer_id } if peer_id == node_a_peer_id),
+        matches!(unchoke_cmd, FolderCmd::PeerUnchoked { peer } if peer == node_a_peer_id),
         "second command must be PeerUnchoked from Node A"
     );
 }

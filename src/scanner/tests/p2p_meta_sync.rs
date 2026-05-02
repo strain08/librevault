@@ -18,9 +18,11 @@ use librevault_core::proto::{ObjectMetadata, PathRevision, SignedMeta};
 use librevault_core::secret::Secret;
 use prost::Message;
 use rocksdb::{DBCompressionType, Options, DB};
+use scanner::folder_engine::FolderCmd;
 use scanner::p2p::{FolderConfig, spawn_p2p};
 use scanner::signed_meta_storage::{SignedMetaStorage, path_id_of, revision_of};
 use tempfile::TempDir;
+use tokio::sync::mpsc;
 use tokio::time::{sleep, timeout};
 
 fn open_tmp_db(dir: &TempDir) -> Arc<DB> {
@@ -68,26 +70,28 @@ async fn meta_sync_two_nodes() {
     store_a.put(&path_id, revision, &signed_meta);
 
     // Spawn nodes.
-    let node_a = spawn_p2p(
-        Keypair::generate_ed25519(),
-        vec![FolderConfig {
-            root_path: Default::default(),
-            secret: secret.clone(),
-            meta_store: Some(store_a.clone()),
-            dss: None,
-            chunk_store: None,
-        }],
-    );
-    let node_b = spawn_p2p(
-        Keypair::generate_ed25519(),
-        vec![FolderConfig {
-            root_path: Default::default(),
-            secret: secret.clone(),
-            meta_store: Some(store_b.clone()),
-            dss: None,
-            chunk_store: None,
-        }],
-    );
+    let node_a = spawn_p2p(Keypair::generate_ed25519());
+    let (folder_tx_a, _rx_a) = mpsc::channel::<FolderCmd>(8);
+    node_a.register_folder(FolderConfig {
+        folder_id: folder_id.clone(),
+        secret: secret.clone(),
+        folder_tx: folder_tx_a,
+        dss: None,
+        chunk_store: None,
+        enc_storage: None,
+        meta_store: Some(store_a.clone()),
+    }).await;
+    let node_b = spawn_p2p(Keypair::generate_ed25519());
+    let (folder_tx_b, _rx_b) = mpsc::channel::<FolderCmd>(8);
+    node_b.register_folder(FolderConfig {
+        folder_id: folder_id.clone(),
+        secret: secret.clone(),
+        folder_tx: folder_tx_b,
+        dss: None,
+        chunk_store: None,
+        enc_storage: None,
+        meta_store: Some(store_b.clone()),
+    }).await;
 
     // Wait for node_a to bind.
     let addr_a = timeout(Duration::from_secs(5), async {
@@ -174,26 +178,28 @@ async fn no_request_when_already_have_revision() {
     store_a.put(&path_id, revision, &signed_meta);
     store_b.put(&path_id, revision, &signed_meta);
 
-    let node_a = spawn_p2p(
-        Keypair::generate_ed25519(),
-        vec![FolderConfig {
-            root_path: Default::default(),
-            secret: secret.clone(),
-            meta_store: Some(store_a),
-            dss: None,
-            chunk_store: None,
-        }],
-    );
-    let node_b = spawn_p2p(
-        Keypair::generate_ed25519(),
-        vec![FolderConfig {
-            root_path: Default::default(),
-            secret: secret.clone(),
-            meta_store: Some(store_b.clone()),
-            dss: None,
-            chunk_store: None,
-        }],
-    );
+    let node_a = spawn_p2p(Keypair::generate_ed25519());
+    let (folder_tx_a, _rx_a) = mpsc::channel::<FolderCmd>(8);
+    node_a.register_folder(FolderConfig {
+        folder_id: folder_id.clone(),
+        secret: secret.clone(),
+        folder_tx: folder_tx_a,
+        dss: None,
+        chunk_store: None,
+        enc_storage: None,
+        meta_store: Some(store_a),
+    }).await;
+    let node_b = spawn_p2p(Keypair::generate_ed25519());
+    let (folder_tx_b, _rx_b) = mpsc::channel::<FolderCmd>(8);
+    node_b.register_folder(FolderConfig {
+        folder_id: folder_id.clone(),
+        secret: secret.clone(),
+        folder_tx: folder_tx_b,
+        dss: None,
+        chunk_store: None,
+        enc_storage: None,
+        meta_store: Some(store_b.clone()),
+    }).await;
 
     let addr_a = timeout(Duration::from_secs(5), async {
         loop {

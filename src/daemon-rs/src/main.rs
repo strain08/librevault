@@ -36,9 +36,10 @@ use rocksdb::{DBCompressionType, IteratorMode, Options, PrefixRange, ReadOptions
 use tokio::time::sleep;
 use tracing::info;
 use tracing_subscriber::EnvFilter;
-use scanner::bucket::{BucketConfig, BucketHandle, spawn_bucket};
+use scanner::bucket::{BucketConfig, spawn_bucket_simple};
+use scanner::folder_engine::{FolderHandle, spawn_folder_engine};
 use scanner::identity::IdentityKeeper;
-use scanner::p2p::{self, FolderConfig};
+use scanner::p2p;
 
 mod settings;
 use settings::{BucketEntry, ConfigManager};
@@ -164,28 +165,7 @@ async fn main() {
             let keeper = IdentityKeeper::new(&identity_path);
             let id_keys = keeper.get();
 
-            let folder_configs: Vec<FolderConfig> = cfg
-                .buckets
-                .iter()
-                .filter_map(|entry| {
-                    Secret::from_str(&entry.secret)
-                        .map(|secret| FolderConfig {
-                            root_path: entry.path.clone(),
-                            secret,
-                            meta_store: None,
-                            dss: None,
-                            chunk_store: None,
-                        })
-                        .map_err(|e| {
-                            tracing::warn!("Invalid secret for {:?}: {e:?}", entry.path);
-                            e
-                        })
-                        .ok()
-                })
-                .collect();
-
-            let p2p = p2p::spawn_p2p(id_keys, folder_configs);
-            let p2p_cmd_tx = p2p.cmd_tx();
+            let p2p = p2p::spawn_p2p(id_keys);
 
             // Dial bootstrap peers (§3.8a).
             for addr_str in &cfg.p2p.bootstrap {
@@ -211,20 +191,26 @@ async fn main() {
                 }
             }
 
-            let mut buckets: Vec<BucketHandle> = Vec::new();
+            let mut folders: Vec<FolderHandle> = Vec::new();
             for entry in &cfg.buckets {
-                info!("Spawning bucket: {:?}", entry.path);
-                let secret = Secret::from_str(&entry.secret).ok();
-                let handle = spawn_bucket(
+                info!("Spawning folder engine: {:?}", entry.path);
+                let secret = match Secret::from_str(&entry.secret) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        tracing::warn!("Invalid secret for {:?}: {e:?}", entry.path);
+                        continue;
+                    }
+                };
+                let handle = spawn_folder_engine(
                     entry.path.clone(),
                     BucketConfig::default(),
-                    Some(p2p_cmd_tx.clone()),
                     secret,
-                ).await.expect("failed to spawn bucket");
-                buckets.push(handle);
+                    &p2p,
+                ).await.expect("failed to spawn folder engine");
+                folders.push(handle);
             }
             let _p2p = p2p;
-            let _buckets = buckets;
+            let _folders = folders;
 
             tokio::select! {
                 _ = tokio::signal::ctrl_c() => {
@@ -234,7 +220,7 @@ async fn main() {
         }
 
         Commands::MakeSnapshot => {
-            let bucket = spawn_bucket(
+            let bucket = spawn_bucket_simple(
                 Path::new(".").to_path_buf(),
                 BucketConfig::default(),
                 None,

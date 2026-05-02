@@ -2,7 +2,6 @@
 
 use std::collections::{HashMap, HashSet};
 use std::net::{Ipv4Addr, Ipv6Addr};
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use futures::StreamExt;
@@ -24,11 +23,10 @@ use librevault_core::proto::{
     sync_request, HaveMeta,
 };
 
-use crate::bucket::BucketCmd;
 use crate::chunkstorage::enc::EncStorage;
 use crate::chunkstorage::ChunkProvider;
 use crate::datastream_storage::DataStreamStorage;
-use crate::downloader::DownloaderCmd;
+use crate::folder_engine::FolderCmd;
 use librevault_core::secret::Secret;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
@@ -45,18 +43,26 @@ use behaviour::NodeBehaviour;
 use peer_book::PeerBook;
 use pex_codec::PexRequest;
 use crate::signed_meta_storage::SignedMetaStorage;
-use protocol::gossip::{have_meta_topic, have_chunk_topic};
+
 
 const PROTOCOL_FAMILY: &str = "librevault/1.0.0";
 
 // ── Public config types ───────────────────────────────────────────────────────
 
+/// Configuration passed when registering a folder with the P2P layer.
+///
+/// Step 6: simplified to only the folder identity and the single outbound
+/// channel back to the `FolderEngine` that owns this folder.
 pub struct FolderConfig {
-    pub root_path: PathBuf,
+    pub folder_id: Vec<u8>,
     pub secret: Secret,
-    pub meta_store: Option<Arc<SignedMetaStorage>>,
+    pub folder_tx: tokio::sync::mpsc::Sender<crate::folder_engine::FolderCmd>,
+    // Upload resources — still provided by bucket/builder until the uploader
+    // is moved into FolderEngine proper.
     pub dss: Option<Arc<DataStreamStorage>>,
     pub chunk_store: Option<Arc<dyn ChunkProvider>>,
+    pub enc_storage: Option<Arc<EncStorage>>,
+    pub meta_store: Option<Arc<SignedMetaStorage>>,
 }
 
 // ── Commands ──────────────────────────────────────────────────────────────────
@@ -91,28 +97,14 @@ pub enum P2PCmd {
         folder_id: Vec<u8>,
         reply: BlockReply,
     },
-    RegisterDownloader {
-        folder_id: Vec<u8>,
-        tx: mpsc::Sender<DownloaderCmd>,
-    },
-    RegisterUploader {
-        folder_id: Vec<u8>,
-        dss: Arc<DataStreamStorage>,
-        chunk_store: Arc<dyn ChunkProvider>,
-        enc_storage: Option<Arc<EncStorage>>,
-    },
     SendSyncResponse {
         channel: request_response::ResponseChannel<SyncResponse>,
         response: SyncResponse,
     },
-    RegisterBucket {
-        folder_id: Vec<u8>,
-        tx: mpsc::Sender<BucketCmd>,
-    },
-    RegisterMetaStore {
-        folder_id: Vec<u8>,
-        store: Arc<SignedMetaStorage>,
-    },
+    /// Register a folder with the P2P layer (replaces the four RegisterX variants).
+    RegisterFolder { config: FolderConfig },
+    /// Unregister a folder: stop routing messages and unsubscribe gossipsub topics.
+    UnregisterFolder { folder_id: Vec<u8> },
     ChokePeer { folder_id: Vec<u8>, peer_id: PeerId },
     UnchokePeer { folder_id: Vec<u8>, peer_id: PeerId },
     SetInterested { folder_id: Vec<u8>, peer_id: PeerId, interested: bool },
@@ -122,7 +114,7 @@ pub enum P2PCmd {
 
 pub struct P2PHandle {
     _task: JoinHandle<()>,
-    pub cmd_tx: mpsc::Sender<P2PCmd>,
+    cmd_tx: mpsc::Sender<P2PCmd>,
 }
 
 impl P2PHandle {
@@ -171,6 +163,14 @@ impl P2PHandle {
         self.cmd_tx.clone()
     }
 
+    pub async fn register_folder(&self, config: FolderConfig) {
+        let _ = self.cmd_tx.send(P2PCmd::RegisterFolder { config }).await;
+    }
+
+    pub async fn unregister_folder(&self, folder_id: Vec<u8>) {
+        let _ = self.cmd_tx.send(P2PCmd::UnregisterFolder { folder_id }).await;
+    }
+
     pub async fn choke_peer(&self, folder_id: Vec<u8>, peer_id: PeerId) {
         let _ = self.cmd_tx.send(P2PCmd::ChokePeer { folder_id, peer_id }).await;
     }
@@ -206,25 +206,25 @@ impl Default for PeerChokeState {
 }
 
 pub(crate) struct FolderState {
-    pub root_path: PathBuf,
-    pub secret: Secret,
-    pub folder_id: Vec<u8>,
-    pub authenticated_peers: HashSet<PeerId>,
-    pub peer_caps: HashMap<PeerId, u32>,
-    pub have_meta_topic: gossipsub::TopicHash,
-    pub have_chunk_topic: gossipsub::TopicHash,
-    pub meta_store: Option<Arc<SignedMetaStorage>>,
-    pub dss: Option<Arc<DataStreamStorage>>,
-    pub chunk_store: Option<Arc<dyn ChunkProvider>>,
-    pub enc_storage: Option<Arc<EncStorage>>,
-    pub downloader_tx: Option<mpsc::Sender<DownloaderCmd>>,
-    pub bucket_cmd_tx: Option<mpsc::Sender<BucketCmd>>,
-    pub peer_choke: HashMap<PeerId, PeerChokeState>,
-    pub pending_have_meta: Vec<(PeerId, HaveMeta)>,
+    pub(in crate::p2p) secret: Secret,
+    pub(in crate::p2p) folder_id: Vec<u8>,
+    pub(in crate::p2p) authenticated_peers: HashSet<PeerId>,
+    pub(in crate::p2p) peer_caps: HashMap<PeerId, u32>,
+    pub(in crate::p2p) have_meta_topic: gossipsub::TopicHash,
+    pub(in crate::p2p) have_chunk_topic: gossipsub::TopicHash,
+    /// Upload resources — needed for serving BlockRequest / MetaRequest.
+    pub(in crate::p2p) meta_store: Option<Arc<SignedMetaStorage>>,
+    pub(in crate::p2p) dss: Option<Arc<DataStreamStorage>>,
+    pub(in crate::p2p) chunk_store: Option<Arc<dyn ChunkProvider>>,
+    pub(in crate::p2p) enc_storage: Option<Arc<EncStorage>>,
+    /// Single outbound channel — replaced the four Optional senders (Step 6).
+    pub(in crate::p2p) folder_tx: mpsc::Sender<FolderCmd>,
+    pub(in crate::p2p) peer_choke: HashMap<PeerId, PeerChokeState>,
+    pub(in crate::p2p) pending_have_meta: Vec<(PeerId, HaveMeta)>,
 }
 
 impl FolderState {
-    pub fn all_peers_lwt_capable(&self) -> bool {
+    pub(in crate::p2p) fn all_peers_lwt_capable(&self) -> bool {
         use handshake::{CAP_MTIME_PRECISE, CAP_TIME_TRUSTED};
         let required = CAP_TIME_TRUSTED | CAP_MTIME_PRECISE;
         !self.authenticated_peers.is_empty()
@@ -235,20 +235,44 @@ impl FolderState {
                     .unwrap_or(false)
             })
     }
+
+    pub(in crate::p2p) fn add_authenticated_peer(&mut self, peer: PeerId, caps: u32) {
+        self.peer_caps.insert(peer, caps);
+        self.authenticated_peers.insert(peer);
+        self.peer_choke.entry(peer).or_default();
+        tracing::trace!(peer = %peer, folder = %hex::encode(&self.folder_id), "peer authenticated");
+    }
 }
 
 pub(crate) struct SwarmState {
-    pub local_peer_id: PeerId,
-    pub folders: HashMap<Vec<u8>, FolderState>,
-    pub listen_addrs: Vec<Multiaddr>,
-    pub topic_index: HashMap<gossipsub::TopicHash, Vec<u8>>,
-    pub pending_block_reqs: HashMap<request_response::OutboundRequestId, (PeerId, Vec<u8>, Vec<Vec<u8>>)>,
-    pub peer_book: PeerBook,
+    pub(in crate::p2p) local_peer_id: PeerId,
+    pub(in crate::p2p) folders: HashMap<Vec<u8>, FolderState>,
+    pub(in crate::p2p) listen_addrs: Vec<Multiaddr>,
+    pub(in crate::p2p) topic_index: HashMap<gossipsub::TopicHash, Vec<u8>>,
+    pub(in crate::p2p) pending_block_reqs: HashMap<request_response::OutboundRequestId, (PeerId, Vec<u8>, Vec<Vec<u8>>)>,
+    pub(in crate::p2p) peer_book: PeerBook,
+}
+
+impl SwarmState {
+    fn add_listen_addr(&mut self, addr: Multiaddr) {
+        tracing::trace!(addr = %addr, "new listen address");
+        self.listen_addrs.push(addr);
+    }
+
+    fn track_block_req(
+        &mut self,
+        req_id: request_response::OutboundRequestId,
+        peer: PeerId,
+        folder_id: Vec<u8>,
+        ct_hashes: Vec<Vec<u8>>,
+    ) {
+        self.pending_block_reqs.insert(req_id, (peer, folder_id, ct_hashes));
+    }
 }
 
 // ── Entry point ───────────────────────────────────────────────────────────────
 
-pub fn spawn_p2p(id_keys: Keypair, folders: Vec<FolderConfig>) -> P2PHandle {
+pub fn spawn_p2p(id_keys: Keypair) -> P2PHandle {
     let local_peer_id = PeerId::from(id_keys.public());
     info!("Local peer id: {local_peer_id}");
 
@@ -271,53 +295,8 @@ pub fn spawn_p2p(id_keys: Keypair, folders: Vec<FolderConfig>) -> P2PHandle {
         swarm.listen_on(addr).unwrap();
     }
 
-    let folder_map: HashMap<Vec<u8>, FolderState> = folders
-        .into_iter()
-        .map(|fc| {
-            let folder_id = fc.secret.get_id();
-            let hmt = have_meta_topic(&fc.secret);
-            let hct = have_chunk_topic(&fc.secret);
-            let state = FolderState {
-                root_path: fc.root_path,
-                folder_id: folder_id.clone(),
-                secret: fc.secret,
-                authenticated_peers: HashSet::new(),
-                peer_caps: HashMap::new(),
-                have_meta_topic: hmt.hash(),
-                have_chunk_topic: hct.hash(),
-                meta_store: fc.meta_store,
-                dss: fc.dss,
-                chunk_store: fc.chunk_store,
-                enc_storage: None,
-                downloader_tx: None,
-                bucket_cmd_tx: None,
-                peer_choke: HashMap::new(),
-                pending_have_meta: Vec::new(),
-            };
-            (folder_id, state)
-        })
-        .collect();
-
-    for fs in folder_map.values() {
-        let hmt = have_meta_topic(&fs.secret);
-        let hct = have_chunk_topic(&fs.secret);
-        swarm.behaviour_mut().gossipsub.subscribe(&hmt).expect("gossipsub subscribe");
-        swarm.behaviour_mut().gossipsub.subscribe(&hct).expect("gossipsub subscribe");
-        info!(
-            "Subscribed to gossipsub topics for folder {}",
-            hex::encode(&fs.folder_id)
-        );
-    }
-
-    let topic_index: HashMap<gossipsub::TopicHash, Vec<u8>> = folder_map
-        .values()
-        .flat_map(|fs| {
-            [
-                (fs.have_meta_topic.clone(), fs.folder_id.clone()),
-                (fs.have_chunk_topic.clone(), fs.folder_id.clone()),
-            ]
-        })
-        .collect();
+    let folder_map: HashMap<Vec<u8>, FolderState> = HashMap::new();
+    let topic_index: HashMap<gossipsub::TopicHash, Vec<u8>> = HashMap::new();
 
     let swarm_state = SwarmState {
         local_peer_id,
@@ -393,11 +372,10 @@ async fn on_p2p_cmd(
                 .unwrap_or(false);
             if peer_choking {
                 if let Some(fs) = state.folders.get(&folder_id) {
-                    if let Some(tx) = &fs.downloader_tx {
-                        for ct_hash in ct_hashes {
-                            let _ = tx.try_send(DownloaderCmd::BlockFailed { peer_id, ct_hash });
-                        }
-                    }
+                    let _ = fs.folder_tx.try_send(FolderCmd::BlocksFailed {
+                        peer: peer_id,
+                        ct_hashes,
+                    });
                 }
             } else {
                 let req = SyncRequest {
@@ -411,7 +389,7 @@ async fn on_p2p_cmd(
                     })),
                 };
                 let req_id = swarm.behaviour_mut().sync.send_request(&peer_id, req);
-                state.pending_block_reqs.insert(req_id, (peer_id, folder_id, ct_hashes));
+                state.track_block_req(req_id, peer_id, folder_id, ct_hashes);
             }
         }
         P2PCmd::SendPushBlockReply { peer_id, folder_id, reply } => {
@@ -421,30 +399,49 @@ async fn on_p2p_cmd(
             };
             swarm.behaviour_mut().sync.send_request(&peer_id, req);
         }
-        P2PCmd::RegisterDownloader { folder_id, tx } => {
-            if let Some(fs) = state.folders.get_mut(&folder_id) {
-                fs.downloader_tx = Some(tx);
+        P2PCmd::RegisterFolder { config } => {
+            let folder_id = config.folder_id.clone();
+            let meta_topic = protocol::gossip::have_meta_topic(&config.secret);
+            let chunk_topic = protocol::gossip::have_chunk_topic(&config.secret);
+            let meta_hash = meta_topic.hash();
+            let chunk_hash = chunk_topic.hash();
+            let _ = swarm.behaviour_mut().gossipsub.subscribe(&meta_topic);
+            let _ = swarm.behaviour_mut().gossipsub.subscribe(&chunk_topic);
+            state.topic_index.insert(meta_hash.clone(), folder_id.clone());
+            state.topic_index.insert(chunk_hash.clone(), folder_id.clone());
+            let fs = FolderState {
+                secret: config.secret,
+                folder_id: folder_id.clone(),
+                authenticated_peers: HashSet::new(),
+                peer_caps: HashMap::new(),
+                have_meta_topic: meta_hash,
+                have_chunk_topic: chunk_hash,
+                meta_store: config.meta_store,
+                dss: config.dss,
+                chunk_store: config.chunk_store,
+                enc_storage: config.enc_storage,
+                folder_tx: config.folder_tx,
+                peer_choke: HashMap::new(),
+                pending_have_meta: Vec::new(),
+            };
+            state.folders.insert(folder_id.clone(), fs);
+            tracing::info!(folder = %hex::encode(&folder_id), "folder registered with P2P");
+            // Initiate handshakes with any peers that are already connected
+            // but haven't authenticated for this folder yet.
+            let connected: Vec<PeerId> = swarm.connected_peers().copied().collect();
+            for peer in connected {
+                protocol::handshake::initiate_handshakes(swarm, state, peer);
             }
         }
-        P2PCmd::RegisterUploader { folder_id, dss, chunk_store, enc_storage } => {
-            if let Some(fs) = state.folders.get_mut(&folder_id) {
-                fs.dss = Some(dss);
-                fs.chunk_store = Some(chunk_store);
-                fs.enc_storage = enc_storage;
-            }
-        }
-        P2PCmd::RegisterBucket { folder_id, tx } => {
-            if let Some(fs) = state.folders.get_mut(&folder_id) {
-                fs.bucket_cmd_tx = Some(tx);
-            }
-        }
-        P2PCmd::RegisterMetaStore { folder_id, store } => {
-            if let Some(fs) = state.folders.get_mut(&folder_id) {
-                fs.meta_store = Some(store);
-                let pending = std::mem::take(&mut fs.pending_have_meta);
-                for (source, hm) in pending {
-                    protocol::gossip::on_have_meta(swarm, state, &folder_id, source, source, hm);
-                }
+        P2PCmd::UnregisterFolder { folder_id } => {
+            if let Some(fs) = state.folders.remove(&folder_id) {
+                let meta_topic = protocol::gossip::have_meta_topic(&fs.secret);
+                let chunk_topic = protocol::gossip::have_chunk_topic(&fs.secret);
+                let _ = swarm.behaviour_mut().gossipsub.unsubscribe(&meta_topic);
+                let _ = swarm.behaviour_mut().gossipsub.unsubscribe(&chunk_topic);
+                state.topic_index.remove(&fs.have_meta_topic);
+                state.topic_index.remove(&fs.have_chunk_topic);
+                tracing::info!(folder = %hex::encode(&folder_id), "folder unregistered from P2P");
             }
         }
         P2PCmd::SendSyncResponse { channel, response } => {
@@ -472,7 +469,7 @@ fn handle_swarm_event(
     match event {
         SwarmEvent::NewListenAddr { address, .. } => {
             info!("Listening on {address}");
-            state.listen_addrs.push(address);
+            state.add_listen_addr(address);
         }
         SwarmEvent::ConnectionEstablished { peer_id, .. } => {
             info!("Connected to {peer_id}");
@@ -486,9 +483,7 @@ fn handle_swarm_event(
                 folder.peer_caps.remove(&peer_id);
                 folder.peer_choke.remove(&peer_id);
                 if was_authenticated {
-                    if let Some(tx) = &folder.downloader_tx {
-                        let _ = tx.try_send(DownloaderCmd::PeerGone { peer_id });
-                    }
+                    let _ = folder.folder_tx.try_send(FolderCmd::PeerLeft { peer: peer_id });
                 }
             }
         }

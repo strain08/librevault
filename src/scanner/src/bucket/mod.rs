@@ -29,7 +29,7 @@ pub mod ignore;
 mod state;
 mod sync_engine;
 
-pub use builder::spawn_bucket;
+pub use builder::{spawn_bucket, spawn_bucket_simple};
 pub(crate) use context::BucketContext;
 pub(crate) use state::BucketState;
 
@@ -73,10 +73,14 @@ struct DeferredMeta {
 
 /// Public handle to a running bucket task.
 pub struct BucketHandle {
-    pub cmd_tx: mpsc::Sender<BucketCmd>,
+    cmd_tx: mpsc::Sender<BucketCmd>,
 }
 
 impl BucketHandle {
+    pub fn cmd_tx(&self) -> mpsc::Sender<BucketCmd> {
+        self.cmd_tx.clone()
+    }
+
     pub async fn reindex_all(&self) {
         let _ = self.cmd_tx.send(BucketCmd::ReindexAll).await;
     }
